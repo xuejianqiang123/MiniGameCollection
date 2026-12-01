@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>扫弦 Jam</title>
+<link rel="stylesheet" href="../../assets/common.css">
+<style>
+  .cj-cards{display:flex;gap:12px;overflow:hidden;padding:12px 0;min-height:104px;align-items:center}
+  .cj-card{flex:0 0 92px;height:82px;border-radius:14px;background:#1e293b;border:1px solid #334155;
+    display:flex;align-items:center;justify-content:center;flex-direction:column;transition:transform .3s,border-color .3s}
+  .cj-card b{font-size:1.3rem;color:#e2e8f0}
+  .cj-card small{font-size:.7rem;color:#64748b}
+  .cj-card.next{border-color:#38bdf8;transform:scale(1.06)}
+  .cj-strings{display:grid;gap:7px;margin-top:14px}
+  .cj-string{height:9px;border-radius:9px;background:#1e293b;transition:background .12s,box-shadow .12s}
+  .cj-string.lit{background:#38bdf8;box-shadow:0 0 14px rgba(56,189,248,.7)}
+  .cj-arrow{text-align:center;font-size:2.6rem;color:#38bdf8;min-height:1.2em}
+</style>
+</head>
+<body>
+<div class="game-page">
+  <div class="game-header">
+    <h1>🎸 扫弦 Jam</h1>
+    <a class="back-link" href="../../">← 返回大厅</a>
+  </div>
+  <div class="hud">
+    <div class="stat"><div class="label">和弦</div><div class="value" id="chord">C</div></div>
+    <div class="stat"><div class="label">扫弦</div><div class="value" id="swipes">0</div></div>
+    <div class="stat"><div class="label">模式</div><div class="value" id="jamMode">自由 Jam</div></div>
+  </div>
+  <p class="hint">指板 1-1…1-6 按住选和弦 · 拨片 A↑/A↓ 上扫/下扫 · 键盘 1-6 选和弦、↑↓ 扫弦</p>
+</div>
+<script src="../../assets/zen-audio.js"></script>
+<script src="../../assets/zen-ui.js"></script>
+<script>
+(function () {
+  var Zen = MiniGameZenAudio.create();
+  var UI = MiniGameZenUI.create({
+    title: '🎸 扫弦 Jam', Zen: Zen,
+    tip: '指板按住 = 品丝，拨片上下 = 扫弦杆。和弦卡片只是建议，不跟也不算错；上扫下扫各弦错开 40ms。'
+  });
+  var CHORDS = [
+    { name: 'C',  notes: [48, 52, 55, 60, 64, 67] },
+    { name: 'G',  notes: [43, 47, 50, 55, 59, 62] },
+    { name: 'Am', notes: [45, 48, 52, 57, 60, 64] },
+    { name: 'F',  notes: [41, 45, 48, 53, 57, 60] },
+    { name: 'Em', notes: [40, 43, 47, 52, 55, 59] },
+    { name: 'Dm', notes: [38, 41, 45, 50, 53, 57] }
+  ];
+  var cur = 0, swipes = 0, suggest = false;
+  var stage = UI.dom.stage;
+  var cardWrap = document.createElement('div'); cardWrap.className = 'cj-cards';
+  var cards = CHORDS.map(function (c, i) {
+    var d = document.createElement('div'); d.className = 'cj-card';
+    var b = document.createElement('b'); b.textContent = c.name;
+    var s = document.createElement('small'); s.textContent = '1-' + (i + 1);
+    d.appendChild(b); d.appendChild(s);
+    d.addEventListener('click', function () { select(i); });
+    cardWrap.appendChild(d); return d;
+  });
+  var strings = document.createElement('div'); strings.className = 'cj-strings';
+  var lineEls = CHORDS[0].notes.map(function () {
+    var d = document.createElement('div'); d.className = 'cj-string'; strings.appendChild(d); return d;
+  });
+  var arrow = document.createElement('div'); arrow.className = 'cj-arrow'; arrow.textContent = '↕';
+  stage.appendChild(cardWrap); stage.appendChild(strings); stage.appendChild(arrow);
+
+  function select(i) {
+    cur = i;
+    document.getElementById('chord').textContent = CHORDS[i].name;
+    cards.forEach(function (d, k) { d.classList.toggle('next', k === i); });
+  }
+  function swipe(dir) {
+    Zen.strum(CHORDS[cur].notes, dir, { gain: 0.55, step: 0.04 });
+    UI.noteDone(CHORDS[cur].notes[0], true);
+    swipes++;
+    document.getElementById('swipes').textContent = swipes;
+    arrow.textContent = dir === 'up' ? '↑' : '↓';
+    var seq = dir === 'up' ? lineEls.slice().reverse() : lineEls;
+    seq.forEach(function (d, i) {
+      setTimeout(function () { d.classList.add('lit'); setTimeout(function () { d.classList.remove('lit'); }, 180); }, i * 40);
+    });
+  }
+  // 和弦散步：每 4 小节仅提示换和弦（建议，不强制、不判错）
+  setInterval(function () {
+    if (!suggest) return;
+    select((cur + 1) % CHORDS.length);
+    UI.setHint('建议换到 ' + CHORDS[cur].name + '；继续弹当前和弦也完全没问题', 1800);
+  }, 16000);
+  document.getElementById('jamMode').style.cursor = 'pointer';
+  document.getElementById('jamMode').addEventListener('click', function () {
+    suggest = !suggest;
+    this.textContent = suggest ? '和弦散步' : '自由 Jam';
+    UI.setHint(suggest ? '已开启和弦散步：每 4 小节给一个建议' : '自由 Jam：没有任何提示');
+  });
+
+  // BLE 拨片 → 扫弦；真拨弦事件优先（不能确定 pickid，方向仍按最近一次拨片方向）
+  var lastDir = 'down';
+  window.addEventListener('ble-pick', function (e) {
+    lastDir = (e.detail && e.detail.dir) === 'up' ? 'up' : 'down';
+    swipe(lastDir);
+  });
+  window.addEventListener('ble-strum', function () { swipe(lastDir); });
+  window.addEventListener('ble-fret', function (e) {
+    var d = e.detail || {};
+    if ((d.row || 99) === 1 && (d.col || 99) >= 1 && (d.col || 99) <= 6) select(d.col - 1);
+  });
+  document.addEventListener('keydown', function (e) {
+    var k = e.key;
+    if (/^[1-6]$/.test(k)) { select(+k - 1); return; }
+    if (k === 'ArrowUp' || k === 'w' || k === 'W') { e.preventDefault(); swipe('up'); }
+    else if (k === 'ArrowDown' || k === 's' || k === 'S') { e.preventDefault(); swipe('down'); }
+  });
+  select(0);
+  document.addEventListener('pointerdown', function () { Zen.unlock(); }, { once: true });
+  document.addEventListener('keydown', function () { Zen.unlock(); }, { once: true });
+  setInterval(function () { Zen.tick(); }, 250);
+})();
+</script>
+<script src="../../assets/ble.js"></script>
+</body>
+</html>

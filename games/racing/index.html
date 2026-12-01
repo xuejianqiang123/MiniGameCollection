@@ -29,9 +29,11 @@
       <button class="btn" id="ov-btn">开始游戏</button>
     </div>
   </div>
-  <p class="hint">电脑：← → 方向键变道 · 手机：点按屏幕左 / 右半边</p>
+  <p class="hint">电脑：← → 方向键变道 · 手机：点按屏幕左 / 右半边<br>道具：氮气推进 / 钉刺布雷 / 车道雷达，右侧面板查看说明</p>
 </div>
 <script src="../../assets/difficulty.js"></script>
+<script src="../../assets/fx.js"></script>
+<script src="../../assets/items.js"></script>
 <script>
 (() => {
   const W = 390, H = 640, LANES = 3, LANE_W = 110, ROAD_X = (W - LANES * LANE_W) / 2;
@@ -46,7 +48,10 @@
     hard:   {name: '极限', start: 6,   accel: 0.0035, max: 14, maxCars: 2, window: 12},
   });
   const laneX = i => ROAD_X + i * LANE_W + LANE_W / 2;
-  let lane, carX, cars, dashes, speed, dist, playing = false, raf, spawnGap, lastOpen;
+  let lane, carX, cars, dashes, speed, dist, carSlowUntil, playing = false, raf, spawnGap, lastOpen;
+  // 共享打击感 + 道具引擎；道具从前方出现，由玩家变道接取
+  const FX = MiniGameFX.create(cv, {W, H, trailColor: '56,189,248'});
+  const Items = MiniGameItems.create(cv, {W, H, game: 'racing'});
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
 
   const COLORS = ['#ef4444', '#f59e0b', '#22c55e', '#8b5cf6', '#ec4899', '#14b8a6'];
@@ -58,8 +63,10 @@
     dashes = Array.from({length: 8}, (_, i) => i * 90);
     speed = Diff.cfg().start;
     dist = 0;
+    carSlowUntil = 0;
     spawnGap = 0;
     lastOpen = 1; // 上一波留出的空道，保证跨波连通
+    FX.reset(); Items.reset();
   }
 
   // 生成一波来车：三条修复——① 整波共用起始 y 与速度（波次齐整）② 空道只与上一波相同或相邻（跨波连通）③ 生成前确认空道纵向窗口无残留车（防卡死）
@@ -90,11 +97,24 @@
   }
 
   function step() {
+    // 顿帧期间只重绘，不推进物理
+    const tf = FX.tick();
+    if (tf.stopped) { draw(); raf = requestAnimationFrame(step); return; }
+    const u = Items.update({x: carX - CAR_W / 2, y: H - 150 - CAR_H / 2, w: CAR_W, h: CAR_H}, {gravity: 0.2});
+    const spd = tf.timeScale * (Items.effect('nitro') > 0 ? 1.4 : 1); // 氮气推进
     const c = Diff.cfg();
     speed = Math.min(c.max, speed + c.accel);
-    dist += speed / 60;
+    const gain = speed / 60 * spd;
+    dist += gain;
     $('score').textContent = Math.floor(dist);
     $('speed').textContent = Math.floor(speed * 18);
+    // 里程碑：每 50 里程触发一次轻度命中反馈（顿帧与震屏都会打断驾驶，故跳过）
+    if (Math.floor(dist / 50) > Math.floor((dist - gain) / 50)) {
+      FX.hit({x: carX - CAR_W / 2, y: H - 200, w: CAR_W, h: CAR_H, hue: 200, combo: FX.state.combo + 1, shake: false});
+      FX.state.stopUntil = 0;
+      // 原版从未调用 onScore；改为从当前车道正上方投放，保持不变道即可接取
+      Items.dropAt(carX, 24);
+    }
 
     // 车道虚线滚动
     for (let i = 0; i < dashes.length; i++) {
@@ -102,7 +122,7 @@
       if (dashes[i] > H) dashes[i] -= H + 90;
     }
     // 平滑变道（插值调快，减少车身滞留在两道交界处的碰撞窗口）
-    carX += (laneX(lane) - carX) * 0.4;
+    carX += (laneX(lane) - carX) * Math.min(1, 0.4 * spd);
 
     // 按帧计时调度波次：间隔 = 车长通过时间 + 12~22 帧变道窗口，确保两波之间留足反应时间
     // （原先按 speed 扣减，而来车净速度只有 speed×0.52，波间距被腰斩，才是真正的死局元凶）
@@ -111,7 +131,8 @@
       spawn();
       spawnGap = Math.round(CAR_H / (speed * 0.52)) + c.window + Math.random() * 10;
     }
-    for (const c of cars) c.y += speed - c.vy;
+    const slowK = Date.now() < carSlowUntil ? 0.5 : 1; // 钉刺布雷：来车减速
+    for (const c of cars) c.y += (speed - c.vy * slowK) * spd;
     cars = cars.filter(c => c.y < H + CAR_H);
 
     // 碰撞：玩家整车 vs 来车整车的标准 AABB。
@@ -124,8 +145,22 @@
       const rl = cx + padX, rr = cx + CAR_W - padX;
       const pt = py + padY, pb = py + CAR_H - padY;
       const ct = c.y + padY, cb = c.y + CAR_H - padY;
-      if (pl < rr && pr > rl && pt < cb && pb > ct) return crash();
+      if (pl < rr && pr > rl && pt < cb && pb > ct) {
+        if (Items.take('nitro')) { // 氮气：撞碎来车，本次免于撞毁
+          FX.bounce();
+          cars.splice(cars.indexOf(c), 1);
+          break;
+        }
+        if (Items.take('spikes')) { // 钉刺：撞碎来车并让后续来车减速
+          FX.bounce();
+          carSlowUntil = Date.now() + 2000;
+          cars.splice(cars.indexOf(c), 1);
+          break;
+        }
+        return crash();
+      }
     }
+    FX.trail(carX, H - 150 + 30, 20);
     draw();
     raf = requestAnimationFrame(step);
   }
@@ -156,6 +191,7 @@
 
   function draw() {
     ctx.clearRect(0, 0, W, H);
+    FX.beginDraw(ctx);
     // 路肩
     ctx.fillStyle = '#14532d';
     ctx.fillRect(0, 0, ROAD_X, H);
@@ -172,10 +208,24 @@
     for (let l = 1; l < LANES; l++)
       for (const d of dashes)
         ctx.fillRect(ROAD_X + l * LANE_W - 3, d, 6, 46);
+    // 车道雷达：顶部预警未来两波来车（取最靠前的两波）
+    if (Items.effect('radar') > 0) {
+      const waves = [...new Set(cars.map(c => Math.floor(c.y / CAR_H)))].slice(0, 2);
+      waves.forEach((w, i) => {
+        cars.filter(c => Math.floor(c.y / CAR_H) === w).forEach(c => {
+          ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 2;
+          ctx.strokeRect(ROAD_X + c.lane * LANE_W + 6, 8 + i * 16, LANE_W - 12, 10);
+        });
+      });
+    }
     // 来车
     for (const c of cars) drawCar(laneX(c.lane), c.y + CAR_H / 2, c.color, true);
     // 玩家
     drawCar(carX, H - 150 + CAR_H / 2, '#38bdf8', false);
+    FX.drawTrail(ctx, 20);
+    Items.draw(ctx);
+    FX.draw(ctx);
+    FX.endDraw(ctx);
   }
 
   function crash() {
@@ -206,7 +256,7 @@
   document.addEventListener('keydown', e => {
     if (e.key === 'ArrowLeft') steer(-1);
     else if (e.key === 'ArrowRight') steer(1);
-    else if (e.key === ' ' && !playing) { e.preventDefault(); start(); }
+    else if (e.key === ' ') { e.preventDefault(); FX.ensureAudio(); if (!playing) start(); }
   });
   cv.addEventListener('pointerdown', e => {
     if (!playing) return;
@@ -214,7 +264,7 @@
     steer(e.clientX - rect.left < rect.width / 2 ? -1 : 1);
   });
 
-  $('ov-btn').addEventListener('click', start);
+  $('ov-btn').addEventListener('click', () => { FX.ensureAudio(); start(); });
   reset();
   draw();
 })();

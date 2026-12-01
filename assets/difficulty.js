@@ -5,6 +5,7 @@
  *   }, { onChange: cfg => {...} });
  *   之后用 Diff.cfg().xxx 读取当前档参数。
  * ←→ 仅在 #overlay 可见（未开始游戏）时切换，不干扰游戏中的方向键操作。
+ * 默认轻松；存档带版本号，旧格式（可能残留 normal）自动作废。
  */
 (function (global) {
   'use strict';
@@ -17,6 +18,10 @@
     '.diff-btn.active{background:var(--accent);color:#04263a;border-color:var(--accent);font-weight:600}',
     '.diff-picker .diff-tip{color:var(--muted);font-size:.78rem;width:100%;text-align:center}'
   ].join('\n');
+
+  // 存档版本：旧版把裸字符串（可能是 normal）直接写进 localStorage，
+  // 导致用户明明没选过、却每次打开都显示标准。旧格式一律作废，回到轻松。
+  var STORE_VERSION = 2;
 
   var PICK_HTML = '<span class="diff-label">难度</span>' +
     '<button type="button" class="diff-btn" data-diff="easy">轻松</button>' +
@@ -43,15 +48,32 @@
     }
   }
 
+  // 读取带版本号的难度；旧格式（裸字符串）或外版本号都视为过期，清理后回默认轻松
+  function readSaved(key) {
+    var raw = null;
+    try { raw = localStorage.getItem(key); } catch (e) { return null; }
+    if (!raw) return null;
+    try {
+      var o = JSON.parse(raw);
+      if (o && o.v === STORE_VERSION) return o.d;
+    } catch (e) { /* 旧格式不是 JSON */ }
+    try { localStorage.removeItem(key); } catch (e) {}
+    return null;
+  }
+
+  function writeSaved(key, d) {
+    try { localStorage.setItem(key, JSON.stringify({v: STORE_VERSION, d: d})); } catch (e) {}
+  }
+
   function create(gameKey, presets, opts) {
     opts = opts || {};
     var order = ['easy', 'normal', 'hard'].filter(function (k) { return !!presets[k]; });
     if (!order.length) order = Object.keys(presets);
     var storageKey = 'mgdiff2.' + gameKey;
-    var saved = null;
-    try { saved = localStorage.getItem(storageKey); } catch (e) {}
-    // 默认轻松：首次进入（以及难度整体下调后的版本升级）都从最容易档开始
-    var diff = presets[saved] ? saved : (presets[opts.default] ? opts.default : order[0]);
+    var saved = readSaved(storageKey);
+    // 默认轻松：无有效存档时永远先选 easy，不依赖对象键顺序或历史存档
+    var defaultKey = presets[opts.default] ? opts.default : (presets.easy ? 'easy' : order[0]);
+    var diff = presets[saved] ? saved : defaultKey;
 
     injectUI();
 
@@ -67,7 +89,7 @@
     }
 
     function apply(notify) {
-      try { localStorage.setItem(storageKey, diff); } catch (e) {}
+      writeSaved(storageKey, diff);
       paint();
       if (notify && typeof opts.onChange === 'function') opts.onChange(presets[diff], diff);
     }

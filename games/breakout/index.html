@@ -25,13 +25,15 @@
     <canvas id="board" width="560" height="640"></canvas>
     <div class="overlay" id="overlay">
       <h2 id="ov-title">打砖块</h2>
-      <p id="ov-msg">移动鼠标 / 手指控制挡板，击碎所有砖块</p>
+      <p id="ov-msg">移动鼠标 / 手指 / ← → 控制挡板，按 ↑ 发射，击碎所有砖块</p>
       <button class="btn" id="ov-btn">开始游戏</button>
     </div>
   </div>
-  <p class="hint">电脑：移动鼠标或 ← → 键，点击 / 空格发射<br>手机：在屏幕任意位置左右滑动控制挡板，点按发射</p>
+  <p class="hint">电脑：移动鼠标或 ← → 键控制挡板，↑ 键发射 / 激光（点击 / 空格仍可用）<br>手机：在屏幕任意位置左右滑动控制挡板，点按发射<br>道具：每击碎 3 块砖掉落一个（黏球发射 / 分裂球 / 激光挡板），右侧面板查看说明<br><span id="pick-msg" style="color:#fbbf24;font-weight:700"></span></p>
 </div>
 <script src="../../assets/difficulty.js"></script>
+<script src="../../assets/fx.js"></script>
+<script src="../../assets/items.js"></script>
 <script>
 (() => {
   const W = 560, H = 640;
@@ -46,7 +48,36 @@
     hard:   {name: '极限', base: 5.2, perStage: 0.7, maxSpeed: 15, paddleW: 110, lives: 3},
   });
 
-  let paddle, ball, bricks, score, lives, stage, playing = false, raf, keys = {};
+  let paddle, ball, extraBalls, bricks, score, lives, stage, laserCharges, lastLaser, playing = false, raf, keys = {};
+  // 共享打击感引擎（8 项效果）与道具引擎（五件套）
+  const FX = MiniGameFX.create(cv, {W, H, trailColor: '56,189,248'});
+  const Items = MiniGameItems.create(cv, {W, H, game: 'breakout'});
+  // 打砖块的球速快、砖块多，9% 概率掉落几乎看不到：改为每碎 3 块必掉一个，存活 12 秒
+  Items.configure({dropRate: 0, dropLife: 12000});
+  let pendingClear = false; // 已打空砖块，等待慢镜结束后再弹过关框
+  let brokenSinceDrop = 0, pickTimer = 0;
+
+  // 砖块命中：顿帧 / 震屏 / 闪白 / 碎片 / 连击升调统一交给共享引擎；得分结算交给道具引擎
+  function hitBrick(b, fromClear) {
+    const combo = FX.state.combo + 1;
+    b.hp--;
+    const dead = b.hp <= 0;
+    if (dead) b.alive = false;
+    FX.hit({x: b.x, y: b.y, w: BW, h: BH, hue: b.hue, dead, combo});
+    score += Items.onScore(dead ? 10 : 5, b.x + BW / 2, b.y + BH / 2);
+    // 每碎 3 块从砖块正下方定点掉一个，玩家移动挡板即可接取；清屏连锁不再重复投放
+    if (dead && !fromClear && ++brokenSinceDrop % 3 === 0) {
+      Items.dropAt(b.x + BW / 2, Math.min(H - 80, b.y + BH + 16));
+    }
+    if (!dead) b.flash = 1; // 未碎砖块也白闪 1 帧
+    if (bricks.every(x => !x.alive) && !pendingClear) {
+      pendingClear = true;
+      FX.finish(() => {
+        end('🎉 过关！', `得分 ${score}，准备进入第 ${stage + 1} 关`, true);
+      });
+    }
+    updateHud();
+  }
 
   function makeBricks() {
     bricks = [];
@@ -55,11 +86,14 @@
       for (let c = 0; c < COLS; c++)
         bricks.push({
           x: BX + c * (BW + BGAP), y: 60 + r * (BH + BGAP),
-          hp: r < 2 ? 2 : 1, hue: hues[r], alive: true
+          hp: r < 2 ? 2 : 1, hue: hues[r], alive: true, flash: 0
         });
   }
 
   function resetBall() {
+    FX.reset();
+    extraBalls = [];
+    pendingClear = false;
     const c = Diff.cfg();
     paddle = {x: W / 2 - c.paddleW / 2, w: c.paddleW, h: 14, y: H - 40};
     // 球速封顶：避免高关卡球速过快穿透砖块/挡板（每帧位移过大导致碰撞漏检）
@@ -71,6 +105,11 @@
   function newGame() {
     const c = Diff.cfg();
     score = 0; lives = c.lives; stage = 1;
+    brokenSinceDrop = 0;
+    laserCharges = 0;
+    clearTimeout(pickTimer);
+    $('pick-msg').textContent = '';
+    Items.reset();
     makeBricks();
     resetBall();
     updateHud();
@@ -78,6 +117,8 @@
 
   function nextStage() {
     stage++;
+    brokenSinceDrop = 0;
+    laserCharges = 0;
     makeBricks();
     resetBall();
     updateHud();
@@ -90,20 +131,38 @@
   }
 
   function step() {
+    if (!playing) return;
+
+    // 共享引擎推进：顿帧期间只重绘静止画面，不推进物理
+    const tf = FX.tick();
+    if (tf.stopped) { draw(); raf = requestAnimationFrame(step); return; }
+
+    const c = Diff.cfg();
+    const u = Items.update({x: paddle.x, y: paddle.y, w: paddle.w, h: paddle.h});
+    if (u.picked.indexOf('laser') >= 0) laserCharges = 4;
+    if (u.picked && u.picked.length) {
+      $('pick-msg').textContent = '🎁 拾取：' + Items.nameOf(u.picked[u.picked.length - 1]);
+      clearTimeout(pickTimer);
+      pickTimer = setTimeout(() => { $('pick-msg').textContent = ''; }, 1800);
+    }
+    const timeScale = tf.timeScale; // 终结慢镜
+
     if (keys.ArrowLeft) paddle.x -= 9;
     if (keys.ArrowRight) paddle.x += 9;
-    paddle.x = Math.max(0, Math.min(W - paddle.w, paddle.x));
+    paddle.w = c.paddleW;
+    paddle.x = Math.max(0, Math.min(W - paddle.w, paddle.x)); // 再用新宽度夹取，避免道具失效瞬间被过度推左
 
     if (ball.stuck) {
       ball.x = paddle.x + paddle.w / 2;
       ball.y = paddle.y - ball.r - 2;
     } else {
-      ball.x += ball.vx;
-      ball.y += ball.vy;
-      if (ball.x < ball.r) { ball.x = ball.r; ball.vx *= -1; }
-      if (ball.x > W - ball.r) { ball.x = W - ball.r; ball.vx *= -1; }
-      if (ball.y < ball.r) { ball.y = ball.r; ball.vy *= -1; }
-      // 挡板反弹：根据命中位置改变角度
+      ball.x += ball.vx * timeScale;
+      ball.y += ball.vy * timeScale;
+      // 撞墙：横向压扁，随后 0.15s 插值回飞行的纵向拉长状态
+      if (ball.x < ball.r) { ball.x = ball.r; ball.vx *= -1; FX.bounce(); }
+      if (ball.x > W - ball.r) { ball.x = W - ball.r; ball.vx *= -1; FX.bounce(); }
+      if (ball.y < ball.r) { ball.y = ball.r; ball.vy *= -1; FX.bounce(); }
+      // 挡板反弹：根据命中位置改变角度；撞板后连击归零
       if (ball.vy > 0 && ball.y + ball.r >= paddle.y && ball.y + ball.r <= paddle.y + paddle.h + 8 &&
           ball.x >= paddle.x - ball.r && ball.x <= paddle.x + paddle.w + ball.r) {
         const t = (ball.x - (paddle.x + paddle.w / 2)) / (paddle.w / 2);
@@ -111,14 +170,37 @@
         ball.vx = Math.cos(ang) * ball.speed;
         ball.vy = Math.sin(ang) * ball.speed;
         ball.y = paddle.y - ball.r;
+        FX.state.combo = 0;
+        if (Items.effect('sticky') > 0 && Items.take('sticky')) ball.stuck = true;
+        if (Items.effect('multi') > 0 && Items.take('multi')) {
+          for (const d of [-0.45, 0.45]) extraBalls.push({
+            x: ball.x, y: ball.y, r: ball.r,
+            vx: Math.cos(ang + d) * ball.speed, vy: Math.sin(ang + d) * ball.speed
+          });
+        }
       }
-      if (ball.y > H + 20) {
+      // 慢镜期间不再判负，保证过关动画完整播放
+      if (!pendingClear && ball.y > H + 20) {
         lives--;
         updateHud();
         if (lives <= 0) return end('游戏结束', `得分 ${score} · 到达第 ${stage} 关`);
         resetBall();
       }
-      // 砖块碰撞
+      // 分裂球的额外球：各自反弹、独立击砖、漏出即消失
+      for (const eb of extraBalls) {
+        eb.x += eb.vx * timeScale; eb.y += eb.vy * timeScale;
+        if (eb.x < eb.r || eb.x > W - eb.r) { eb.x = Math.max(eb.r, Math.min(W - eb.r, eb.x)); eb.vx *= -1; }
+        if (eb.y < eb.r) { eb.y = eb.r; eb.vy *= -1; }
+        if (eb.y > H + 20) { eb.dead = true; continue; }
+        for (const b of bricks) {
+          if (!b.alive) continue;
+          if (eb.x + eb.r > b.x && eb.x - eb.r < b.x + BW && eb.y + eb.r > b.y && eb.y - eb.r < b.y + BH) {
+            eb.vy *= -1; hitBrick(b); break;
+          }
+        }
+      }
+      extraBalls = extraBalls.filter(eb => !eb.dead);
+      // 砖块碰撞：统一交给 hitBrick 触发打击感
       for (const b of bricks) {
         if (!b.alive) continue;
         if (ball.x + ball.r > b.x && ball.x - ball.r < b.x + BW &&
@@ -126,27 +208,26 @@
           const overlapX = Math.min(ball.x + ball.r - b.x, b.x + BW - (ball.x - ball.r));
           const overlapY = Math.min(ball.y + ball.r - b.y, b.y + BH - (ball.y - ball.r));
           if (overlapX < overlapY) ball.vx *= -1; else ball.vy *= -1;
-          b.hp--;
-          if (b.hp <= 0) { b.alive = false; score += 10; }
-          else score += 5;
-          updateHud();
+          hitBrick(b);
           break;
         }
       }
-      if (bricks.every(b => !b.alive)) {
-        end('🎉 过关！', `得分 ${score}，准备进入第 ${stage + 1} 关`, true);
-        return;
-      }
     }
+
+    // 拖尾：记录最近 8 个球位置
+    FX.trail(ball.x, ball.y, ball.r);
     draw();
     raf = requestAnimationFrame(step);
   }
 
   function draw() {
     ctx.clearRect(0, 0, W, H);
+    FX.beginDraw(ctx); // 镜头推近 + 震屏
+
+    // 砖块；被击中的那一帧整块闪白
     for (const b of bricks) {
       if (!b.alive) continue;
-      ctx.fillStyle = `hsl(${b.hue}, 70%, ${b.hp > 1 ? 42 : 58}%)`;
+      ctx.fillStyle = b.flash > 0 ? '#ffffff' : `hsl(${b.hue}, 70%, ${b.hp > 1 ? 42 : 58}%)`;
       ctx.beginPath();
       ctx.roundRect(b.x, b.y, BW, BH, 4);
       ctx.fill();
@@ -155,10 +236,28 @@
     ctx.beginPath();
     ctx.roundRect(paddle.x, paddle.y, paddle.w, paddle.h, 7);
     ctx.fill();
+
+    // 球的半透明拖尾（主体之前绘制）
+    FX.drawTrail(ctx, ball.r);
+
+    // 飞行时纵向拉长；撞墙瞬间压扁（scaleX 1.3 / scaleY 0.7）
+    const sq = FX.squashScale();
     ctx.fillStyle = '#f1f5f9';
+    ctx.save();
+    ctx.translate(ball.x, ball.y);
+    ctx.scale(sq.sx, sq.sy);
     ctx.beginPath();
-    ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+    ctx.arc(0, 0, ball.r, 0, Math.PI * 2);
     ctx.fill();
+    ctx.restore();
+    ctx.fillStyle = '#c4b5fd';
+    for (const eb of extraBalls) { ctx.beginPath(); ctx.arc(eb.x, eb.y, eb.r, 0, Math.PI * 2); ctx.fill(); }
+
+    Items.draw(ctx); // 掉落中的道具
+    FX.draw(ctx);    // 碎片 + 闪白（主体之后）
+    FX.endDraw(ctx);
+
+    for (const b of bricks) if (b.flash > 0) b.flash--;
   }
 
   function end(title, msg, cleared = false) {
@@ -168,6 +267,7 @@
     $('ov-msg').textContent = msg;
     $('ov-btn').textContent = cleared ? '下一关' : '再来一局';
     $('ov-btn').onclick = () => {
+      FX.ensureAudio();
       cleared ? nextStage() : newGame();
       playing = true;
       $('overlay').classList.add('hidden');
@@ -210,15 +310,24 @@
   document.addEventListener('touchend', e => {
     if (lastTouchX === null) return;
     lastTouchX = null;
-    if (!touchMoved) release(); // 点按（非滑动）发射小球
+    if (!touchMoved) { FX.ensureAudio(); release(); } // 点按（非滑动）发射小球
   });
 
-  cv.addEventListener('click', release);
+  cv.addEventListener('click', () => { FX.ensureAudio(); release(); });
   document.addEventListener('keydown', e => {
     keys[e.key] = true;
-    if (e.key === ' ') {
+    // ↑ 为发射主键；空格与点击保留兼容，避免老玩家突然不能玩
+    if (e.key === 'ArrowUp' || e.key === ' ') {
       e.preventDefault();
-      // 游戏中发射；结束/过关界面按空格等同点按钮，避免空格无法开局
+      FX.ensureAudio();
+      // 激光挡板：↑ 消耗一格能量，击碎最上方一块砖
+      if (playing && laserCharges > 0 && Items.effect('laser') > 0 && Date.now() - lastLaser > 200) {
+        lastLaser = Date.now();
+        laserCharges--;
+        const target = bricks.filter(b => b.alive).sort((a, b) => a.y - b.y)[0];
+        if (target) hitBrick(target);
+      }
+      // 游戏中发射；结束/过关界面等同点按钮，避免无法开局
       if (playing) release();
       else $('ov-btn').click();
     }
@@ -226,6 +335,7 @@
   document.addEventListener('keyup', e => { keys[e.key] = false; });
 
   $('ov-btn').onclick = () => {
+    FX.ensureAudio();
     newGame();
     playing = true;
     $('overlay').classList.add('hidden');

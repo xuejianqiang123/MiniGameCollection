@@ -28,9 +28,11 @@
       <button class="btn" id="ov-btn">开始游戏</button>
     </div>
   </div>
-  <p class="hint">电脑可用 D F J K 四个键对应四列 · 速度会越来越快</p>
+  <p class="hint">电脑可用 D F J K 四个键对应四列 · 速度会越来越快<br>道具：节拍器 / 柔化判定 / 连击护符，右侧面板查看说明</p>
 </div>
 <script src="../../assets/difficulty.js"></script>
+<script src="../../assets/fx.js"></script>
+<script src="../../assets/items.js"></script>
 <script>
 (() => {
   const W = 400, H = 640, COLS = 4, CW = W / COLS, TH = 160;
@@ -43,7 +45,11 @@
     normal: {name: '标准', start: 2.2, accel: 0.0008, max: 6},
     hard:   {name: '极限', start: 3.6, accel: 0.0022, max: 10},
   });
-  let rows, offset, speed, score, playing = false, raf, flashCol = null, flashTimer = 0, failTile = null;
+  let rows, offset, speed, score, combo, hitsSinceDrop, playing = false, raf, flashCol = null, flashTimer = 0, failTile = null;
+  // 共享打击感 + 道具引擎；道具随方块下落，点击对应列即可接取
+  const FX = MiniGameFX.create(cv, {W, H, trailColor: '56,189,248'});
+  const Items = MiniGameItems.create(cv, {W, H, game: 'pianotiles'});
+  Items.configure({dropRate: 0, dropLife: 10000}); // 按点击里程碑定点投放
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
 
   // rows[0] 是最下面一行；每行一个黑块列号 + 是否已点
@@ -55,13 +61,22 @@
     rows = Array.from({length: Math.ceil(H / TH) + 2}, newRow);
     offset = 0;
     speed = Diff.cfg().start;
-    score = 0;
+    score = 0; combo = 0; hitsSinceDrop = 0;
     failTile = null;
+    FX.reset(); Items.reset();
     $('score').textContent = 0;
   }
 
   function step() {
-    offset += speed;
+    const tf = FX.tick();
+    if (tf.stopped) { draw(); raf = requestAnimationFrame(step); return; }
+    // 道具跟随方块下落；玩家最近点击的列即接取区（底部一块）
+    const catcher = flashCol !== null
+      ? {x: flashCol * CW + 8, y: H - TH * 0.5, w: CW - 16, h: TH * 0.5}
+      : null;
+    const u = Items.update(catcher, {fall: speed * tf.timeScale});
+    const spd = tf.timeScale;
+    offset += speed * spd;
     const c = Diff.cfg();
     speed = Math.min(c.max, speed + c.accel);
     if (offset >= TH) {
@@ -69,7 +84,10 @@
       const bottom = rows.shift();
       rows.push(newRow());
       // 漏点的行已 shift 出数组，标红最底行(rows[0])才是玩家漏掉的位置，而非刚推入的顶部新行
-      if (!bottom.hit) return fail(bottom.black, 0, true); // 黑块漏点
+      if (!bottom.hit) {
+        if (Items.take('charm')) { combo = 0; /* 连击护符：保命但连击归零、本次不得分 */ }
+        else return fail(bottom.black, 0, true); // 黑块漏点
+      }
     }
     draw();
     if (playing) raf = requestAnimationFrame(step);
@@ -82,6 +100,7 @@
 
   function draw() {
     ctx.clearRect(0, 0, W, H);
+    FX.beginDraw(ctx);
     for (let i = 0; i < rows.length; i++) {
       const y = rowY(i);
       if (y > H || y + TH < 0) continue;
@@ -101,11 +120,21 @@
         }
       }
     }
+    if (Items.effect('metro') > 0) {
+      // 节拍器：判定线脉冲圈，每拍收缩到判定点（纯视觉辅助，不替玩家点击）
+      const y = H - 26, t = (Date.now() % 600) / 600;
+      ctx.strokeStyle = 'rgba(251,191,36,' + (0.25 + 0.5 * t).toFixed(2) + ')';
+      ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.ellipse(W / 2, y, 30 + 150 * (1 - t), 8 + 26 * (1 - t), 0, 0, Math.PI * 2); ctx.stroke();
+    }
     if (flashTimer > 0 && flashCol !== null) {
       ctx.fillStyle = `rgba(56, 189, 248, ${flashTimer / 12 * 0.35})`;
       ctx.fillRect(flashCol * CW, 0, CW, H);
       flashTimer--;
     }
+    Items.draw(ctx);
+    FX.draw(ctx);
+    FX.endDraw(ctx);
   }
 
   function tapCol(col, clientY) {
@@ -126,10 +155,17 @@
     const row = rows[idx];
     if (row.black === col && !row.hit) {
       row.hit = true;
-      score++;
+      FX.hit({x: col * CW, y: rowY(idx), w: CW, h: TH, color: '#0f172a',
+              dead: true, combo: FX.state.combo + 1}); // 点中黑块：闪白+碎片+升调
+      FX.state.stopUntil = 0; // 连点游戏不做顿帧，避免打断操作
+      combo++;
+      score += Items.onScore(1, col * CW + CW / 2, rowY(idx) + TH / 2);
+      if (++hitsSinceDrop >= 20) { hitsSinceDrop = 0; Items.dropAt(col * CW + CW / 2, H - TH); }
       $('score').textContent = score;
       flashCol = col;
-      flashTimer = 12;
+      flashTimer = Items.effect('soft') > 0 ? 20 : 12; // 柔化判定：高亮窗口更久
+    } else if (Items.take('charm')) {
+      row.hit = true; combo = 0; // 连击护符：点错免死，连击归零、本次不得分
     } else {
       fail(col, idx, false);
     }
@@ -165,10 +201,10 @@
   const KEYMAP = {d: 0, f: 1, j: 2, k: 3, D: 0, F: 1, J: 2, K: 3};
   document.addEventListener('keydown', e => {
     if (e.key in KEYMAP) tapCol(KEYMAP[e.key]);
-    else if (e.key === ' ' && !playing) { e.preventDefault(); start(); }
+    else if (e.key === ' ') { e.preventDefault(); FX.ensureAudio(); if (!playing) start(); }
   });
 
-  $('ov-btn').addEventListener('click', start);
+  $('ov-btn').addEventListener('click', () => { FX.ensureAudio(); start(); });
   reset();
   draw();
 })();

@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>拨片琶音垫</title>
+<link rel="stylesheet" href="../../assets/common.css">
+<style>
+  .pa-layout{display:grid;grid-template-columns:1.1fr .9fr;gap:16px;align-items:center;min-height:360px}
+  .pa-chords{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+  .pa-chord{padding:14px 4px;text-align:center;line-height:1.3}
+  .pa-chord b{display:block;font-size:1.1rem}
+  .pa-chord small{color:#94a3b8;font-size:.72rem}
+  .pa-ring{width:210px;height:210px;border-radius:50%;border:3px solid #38bdf8;margin:0 auto;
+    display:flex;align-items:center;justify-content:center;flex-direction:column;gap:6px;
+    box-shadow:0 0 30px rgba(56,189,248,.18);transition:transform .12s,box-shadow .12s}
+  .pa-ring.pulse{transform:scale(1.06);box-shadow:0 0 48px rgba(56,189,248,.55)}
+  .pa-ring .pa-dir{font-size:2.4rem;color:#e2e8f0}
+  .pa-ring .pa-name{font-size:.9rem;color:#94a3b8}
+  @media(max-width:1239px){.pa-layout{grid-template-columns:1fr}.pa-ring{width:160px;height:160px}}
+</style>
+</head>
+<body>
+<div class="game-page">
+  <div class="game-header">
+    <h1>🌧️ 拨片琶音垫</h1>
+    <a class="back-link" href="../../">← 返回大厅</a>
+  </div>
+  <div class="hud">
+    <div class="stat"><div class="label">当前和弦</div><div class="value" id="chord">C</div></div>
+    <div class="stat"><div class="label">音色层</div><div class="value" id="layer">1</div></div>
+    <div class="stat"><div class="label">拨动</div><div class="value" id="picks">0</div></div>
+  </div>
+  <p class="hint">指板 1-1…1-6 选和弦 · A/B 拨片上下拨触发琶音 · 键盘 1-6 选和弦、↑↓ 拨动</p>
+</div>
+<script src="../../assets/zen-audio.js"></script>
+<script src="../../assets/zen-ui.js"></script>
+<script>
+(function () {
+  var Zen = MiniGameZenAudio.create();
+  var UI = MiniGameZenUI.create({
+    title: '🌧️ 拨片琶音垫', Zen: Zen,
+    tip: '背景是无限延伸的柔和声景。指板选和弦、拨片上下拨动扫出琶音——呼吸圈内拨最响，圈外也响，永远不算错。'
+  });
+  var CHORDS = [
+    { name: 'C',  notes: [48, 52, 55, 60, 64] },
+    { name: 'G',  notes: [43, 47, 50, 55, 59] },
+    { name: 'Am', notes: [45, 48, 52, 57, 60] },
+    { name: 'F',  notes: [41, 45, 48, 53, 57] },
+    { name: 'Em', notes: [40, 43, 47, 52, 55] },
+    { name: 'Dm', notes: [38, 41, 45, 50, 53] }
+  ];
+  var cur = 0, layer = 1, pickCount = 0;
+  var layout = document.createElement('div'); layout.className = 'pa-layout';
+  var left = document.createElement('div');
+  var grid = document.createElement('div'); grid.className = 'pa-chords';
+  var chordEls = CHORDS.map(function (c, i) {
+    var d = document.createElement('div'); d.className = 'zen-key pa-chord';
+    var b = document.createElement('b'); b.textContent = c.name;
+    var s = document.createElement('small'); s.textContent = '指板 1-' + (i + 1);
+    d.appendChild(b); d.appendChild(s);
+    d.addEventListener('click', function () { select(i); arpeggio('down'); });
+    grid.appendChild(d); return d;
+  });
+  left.appendChild(grid);
+  var note = document.createElement('div'); note.className = 'zen-tip';
+  note.textContent = '每 8 小节自动叠加一层音色；拨错方向、选错和弦也不会难听。';
+  left.appendChild(note);
+  var right = document.createElement('div');
+  var ring = document.createElement('div'); ring.className = 'pa-ring';
+  var dir = document.createElement('div'); dir.className = 'pa-dir'; dir.textContent = '↕';
+  var nm = document.createElement('div'); nm.className = 'pa-name'; nm.textContent = '拨片上下拨';
+  ring.appendChild(dir); ring.appendChild(nm);
+  right.appendChild(ring);
+  layout.appendChild(left); layout.appendChild(right);
+  UI.dom.stage.appendChild(layout);
+
+  function select(i) {
+    cur = i;
+    document.getElementById('chord').textContent = CHORDS[i].name;
+    chordEls.forEach(function (d, k) { d.classList.toggle('lit', k === i); });
+    nm.textContent = CHORDS[i].name + ' · ' + (layer) + ' 层';
+  }
+  function arpeggio(direction) {
+    Zen.strum(CHORDS[cur].notes, direction, { gain: 0.5, step: 0.055 });
+    UI.noteDone(CHORDS[cur].notes[0]);
+    pickCount++;
+    document.getElementById('picks').textContent = pickCount;
+    dir.textContent = direction === 'up' ? '↑' : '↓';
+    ring.classList.add('pulse');
+    setTimeout(function () { ring.classList.remove('pulse'); }, 160);
+  }
+  // 背景声景：4 秒换一次和弦垫，音色层每 8 小节（约 32 秒 @60BPM）叠加
+  Zen.pad(CHORDS[0].notes, 600000, { every: 4000, gain: 0.12 });
+  setInterval(function () {
+    Zen.pad(CHORDS[cur].notes, 8000, { every: 3000, gain: 0.07 * layer });
+    if (layer < 4 && pickCount > layer * 12) {
+      layer++;
+      document.getElementById('layer').textContent = layer;
+      UI.setHint('✨ 叠加第 ' + layer + ' 层音色', 1600);
+    }
+  }, 32000);
+
+  // BLE 拨片：ble-pick 是角度判向（可用）；真拨弦 ble-strum 一旦到来优先用它触发
+  window.addEventListener('ble-pick', function (e) {
+    var d = e.detail || {};
+    arpeggio(d.dir === 'up' ? 'up' : 'down');
+  });
+  window.addEventListener('ble-strum', function (e) {
+    var d = e.detail || {};
+    // root 是已确认字段，落在 0..11 时用来选和弦；其余字节不解读
+    if (typeof d.root === 'number' && d.root >= 0 && d.root <= 11) {
+      var guess = [0, 7, 9, 5, 4, 2].indexOf(d.root);
+      if (guess >= 0) select(guess);
+    }
+    arpeggio('down');
+  });
+  window.addEventListener('ble-fret', function (e) {
+    var d = e.detail || {};
+    if ((d.row || 99) === 1 && (d.col || 99) >= 1 && (d.col || 99) <= 6) select(d.col - 1);
+  });
+  document.addEventListener('keydown', function (e) {
+    var k = e.key;
+    if (/^[1-6]$/.test(k)) { select(+k - 1); return; }
+    if (k === 'ArrowUp' || k === 'w' || k === 'W') { e.preventDefault(); arpeggio('up'); }
+    else if (k === 'ArrowDown' || k === 's' || k === 'S') { e.preventDefault(); arpeggio('down'); }
+  });
+  select(0);
+  document.addEventListener('pointerdown', function () { Zen.unlock(); }, { once: true });
+  document.addEventListener('keydown', function () { Zen.unlock(); }, { once: true });
+  setInterval(function () { Zen.tick(); }, 250);
+  UI.setHint('用指板 1-1…1-6 选和弦，拨片上下拨出琶音；没有谱面、没有判定', 4500);
+})();
+</script>
+<script src="../../assets/ble.js"></script>
+</body>
+</html>

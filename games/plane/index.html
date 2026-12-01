@@ -29,9 +29,11 @@
       <button class="btn" id="ov-btn">开始游戏</button>
     </div>
   </div>
-  <p class="hint">电脑：移动鼠标或方向键 / WASD 控制战机 · 手机：屏幕任意位置滑动<br>紫色大型敌机更耐打、分数更高</p>
+  <p class="hint">电脑：移动鼠标或方向键 / WASD 控制战机 · 手机：屏幕任意位置滑动<br>紫色大型敌机更耐打、分数更高<br>道具：集火激光 / 僚机 / 电磁脉冲，右侧面板查看说明（↑ 发射激光）</p>
 </div>
 <script src="../../assets/difficulty.js"></script>
+<script src="../../assets/fx.js"></script>
+<script src="../../assets/items.js"></script>
 <script>
 (() => {
   const W = 480, H = 640;
@@ -44,15 +46,19 @@
     normal: {name: '标准', vy: 1.5, spawn: 62, bigRate: 0.10, lives: 5},
     hard:   {name: '极限', vy: 2.1, spawn: 46, bigRate: 0.18, lives: 3},
   });
-  let ship, bullets, enemies, particles, stars, score, lives, tick, playing = false, raf, invincible;
+  let ship, bullets, enemies, particles, stars, score, lives, tick, laserCharges, playing = false, raf, invincible;
   const keys = {}; // 键盘/拨片输入：方向键与 WASD 均可移动战机
+  // 共享打击感 + 道具引擎
+  const FX = MiniGameFX.create(cv, {W, H, trailColor: '56,189,248'});
+  const Items = MiniGameItems.create(cv, {W, H, game: 'plane'});
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
 
   function reset() {
     ship = {x: W / 2, y: H - 80, w: 40, h: 46};
     bullets = []; enemies = []; particles = [];
     stars = Array.from({length: 60}, () => ({x: Math.random() * W, y: Math.random() * H, s: Math.random() * 1.6 + 0.4}));
-    score = 0; lives = Diff.cfg().lives; tick = 0; invincible = 0;
+    score = 0; lives = Diff.cfg().lives; tick = 0; invincible = 0; laserCharges = 0;
+    FX.reset(); Items.reset();
     updateHud();
   }
 
@@ -82,24 +88,33 @@
 
   function step() {
     tick++;
+    // 顿帧：跳过本帧物理
+    const tf = FX.tick();
+    if (tf.stopped) { draw(); raf = requestAnimationFrame(step); return; }
+    const u = Items.update({x: ship.x - ship.w / 2, y: ship.y - ship.h / 2, w: ship.w, h: ship.h}, {gravity: 0.05});
+    const spd = tf.timeScale;
     // 键盘/拨片移动，与鼠标、触摸共用同一边界约束
     const kx = (keys.ArrowLeft ? -1 : 0) + (keys.ArrowRight ? 1 : 0);
     const ky = (keys.ArrowUp ? -1 : 0) + (keys.ArrowDown ? 1 : 0);
     if (kx || ky) {
-      ship.x = Math.max(20, Math.min(W - 20, ship.x + kx * 6));
-      ship.y = Math.max(H / 2, Math.min(H - 30, ship.y + ky * 6));
+      ship.x = Math.max(20, Math.min(W - 20, ship.x + kx * 6 * spd));
+      ship.y = Math.max(H / 2, Math.min(H - 30, ship.y + ky * 6 * spd));
     }
     // 星空背景
-    for (const s of stars) { s.y += s.s; if (s.y > H) { s.y = 0; s.x = Math.random() * W; } }
+    for (const s of stars) { s.y += s.s * spd; if (s.y > H) { s.y = 0; s.x = Math.random() * W; } }
     // 自动开火
     if (tick % 9 === 0) bullets.push({x: ship.x, y: ship.y - 26, vy: -9});
+    if (Items.effect('wingman') > 0 && tick % 12 === 0) { // 僚机：自动射击
+      bullets.push({x: ship.x - 34, y: ship.y - 20, vy: -9});
+      bullets.push({x: ship.x + 34, y: ship.y - 20, vy: -9});
+    }
     // 敌机生成，随时间加快（间隔有下限，不会无限密集）
     const spawnGap = Math.max(14, Diff.cfg().spawn - Math.floor(tick / 400));
     if (tick % spawnGap === 0) spawnEnemy();
 
-    bullets = bullets.filter(b => (b.y += b.vy) > -12);
+    bullets = bullets.filter(b => (b.y += b.vy * spd) > -12);
     for (const e of enemies) {
-      e.y += e.vy; e.x += e.vx;
+      e.y += e.vy * spd; e.x += e.vx * spd;
       // 越界时夹紧到边界并固定反弹方向，避免在边界反复翻转 vx 造成抖动
       if (e.x < e.r) { e.x = e.r; e.vx = Math.abs(e.vx); }
       else if (e.x > W - e.r) { e.x = W - e.r; e.vx = -Math.abs(e.vx); }
@@ -111,7 +126,9 @@
         if (e.hp > 0 && Math.hypot(b.x - e.x, b.y - e.y) < e.r + 4) {
           e.hp--; b.dead = true;
           if (e.hp <= 0) {
-            score += e.big ? 50 : 10;
+            FX.hit({x: e.x - e.r, y: e.y - e.r, w: e.r * 2, h: e.r * 2,
+                    color: e.big ? '#c084fc' : '#f87171', dead: true, combo: FX.state.combo + 1});
+            score += Items.onScore(e.big ? 50 : 10, e.x, e.y);
             boom(e.x, e.y, e.big ? '#c084fc' : '#f87171');
             updateHud();
           }
@@ -127,15 +144,38 @@
       if (e.y > H + e.r * 2) return false;
       if (invincible <= 0 && Math.hypot(e.x - ship.x, e.y - ship.y) < e.r + 16) {
         boom(e.x, e.y, '#fbbf24');
-        loseLife();
+        FX.bounce(); // 撞机挤压
+        if (!Items.take('emp')) loseLife(); // 电磁脉冲：受击时清弹并伤敌
+        else {
+          invincible = 60;
+          for (const e of enemies) if (e.hp > 0) {
+            e.hp--;
+            if (e.hp <= 0) { score += Items.onScore(e.big ? 50 : 10, e.x, e.y); boom(e.x, e.y, '#38bdf8'); }
+          }
+          enemies = enemies.filter(e => e.hp > 0);
+          updateHud();
+        }
         return false;
       }
       return true;
     });
     particles = particles.filter(p => {
-      p.x += p.vx; p.y += p.vy; p.vy += 0.05;
+      p.x += p.vx * spd; p.y += p.vy * spd; p.vy += 0.05 * spd;
       return --p.life > 0;
     });
+    if (u.picked.indexOf('focus') >= 0) laserCharges = 4;
+    if (laserCharges > 0 && keys.ArrowUp && tick % 6 === 0) { // 集火激光：穿透同列敌机
+      laserCharges--;
+      const col = enemies.filter(e => Math.abs(e.x - ship.x) < 22).sort((a, b) => a.y - b.y);
+      for (const e of col) {
+        e.hp -= 2;
+        FX.hit({x: e.x - e.r, y: e.y - e.r, w: e.r * 2, h: e.r * 2, hue: 190, dead: true, combo: FX.state.combo + 1});
+        if (e.hp <= 0) { score += Items.onScore(e.big ? 50 : 10, e.x, e.y); boom(e.x, e.y, '#fb7185'); }
+      }
+      enemies = enemies.filter(e => e.hp > 0);
+      updateHud();
+    }
+    FX.trail(ship.x, ship.y + 12, 12); // 战机尾焰拖尾
     draw();
     if (playing) raf = requestAnimationFrame(step);
   }
@@ -149,6 +189,7 @@
 
   function draw() {
     ctx.clearRect(0, 0, W, H);
+    FX.beginDraw(ctx);
     ctx.fillStyle = '#94a3b8';
     for (const s of stars) ctx.fillRect(s.x, s.y, s.s, s.s);
     // 子弹
@@ -195,6 +236,10 @@
       ctx.fillRect(p.x - 2, p.y - 2, 4, 4);
     }
     ctx.globalAlpha = 1;
+    FX.drawTrail(ctx, 12);
+    Items.draw(ctx);
+    FX.draw(ctx);
+    FX.endDraw(ctx);
   }
 
   function gameOver() {
@@ -250,7 +295,7 @@
     if (k === 'd') keys.ArrowRight = playing;
     if (k === 'w') keys.ArrowUp = playing;
     if (k === 's') keys.ArrowDown = playing;
-    if (k === ' ' && !playing) start();
+    if (k === ' ') { FX.ensureAudio(); if (!playing) start(); }
   });
   document.addEventListener('keyup', e => {
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
@@ -261,7 +306,7 @@
     if (k === 's') keys.ArrowDown = false;
   });
 
-  $('ov-btn').addEventListener('click', start);
+  $('ov-btn').addEventListener('click', () => { FX.ensureAudio(); start(); });
   reset();
   draw();
 })();

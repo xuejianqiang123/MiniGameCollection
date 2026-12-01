@@ -29,9 +29,11 @@
       <button class="btn" id="ov-btn">开始游戏</button>
     </div>
   </div>
-  <p class="hint">电脑：← → 方向键 · 手机：按住屏幕左 / 右半边<br>红色尖刺平台扣血 · 蓝色传送带会带着你跑 · 掉出屏幕底部即失败</p>
+  <p class="hint">电脑：← → 方向键 · 手机：按住屏幕左 / 右半边<br>红色尖刺平台扣血 · 蓝色传送带会带着你跑 · 掉出屏幕底部即失败<br>道具：回弹靴 / 探照灯 / 碎石锤，右侧面板查看说明</p>
 </div>
 <script src="../../assets/difficulty.js"></script>
+<script src="../../assets/fx.js"></script>
+<script src="../../assets/items.js"></script>
 <script>
 (() => {
   const W = 400, H = 600, PW = 90, PH = 16, SPIKE_H = 26;
@@ -45,6 +47,9 @@
     hard:   {name: '极限', speed: 1.15, accel: 0.00035, max: 2.8, spike: 0.16, belt: 0.34, hp: 5},
   });
   let player, plats, floors, hp, invincible, scrollSpeed, playing = false, raf, keys = {}, touchDir = 0, frame;
+  // 共享打击感 + 道具引擎；道具随平台上移，由玩家碰到拾取
+  const FX = MiniGameFX.create(cv, {W, H, trailColor: '250,204,21'});
+  const Items = MiniGameItems.create(cv, {W, H, game: 'down100'});
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
 
   // 生成平台：横向位置限定在上一块的「可达范围」内，避免相邻两块横向跨太远导致必死局。
@@ -78,6 +83,7 @@
     invincible = 0;
     scrollSpeed = Diff.cfg().speed;
     frame = 0;
+    FX.reset(); Items.reset();
     updateHud();
   }
 
@@ -96,19 +102,25 @@
 
   function step() {
     frame++;
+    // 顿帧期间只重绘，不推进物理
+    const tf = FX.tick();
+    if (tf.stopped) { draw(); raf = requestAnimationFrame(step); return; }
+    const u = Items.update({x: player.x - 13, y: player.y - 18, w: 26, h: 38},
+                           {fall: 0, driftX: 0, gravity: -scrollSpeed * tf.timeScale});
+    const spd = tf.timeScale;
     const c = Diff.cfg();
     scrollSpeed = Math.min(c.max, scrollSpeed + c.accel);
     if (invincible > 0) invincible--;
 
     const dir = (keys.ArrowLeft ? -1 : 0) + (keys.ArrowRight ? 1 : 0) + touchDir;
-    player.x += dir * 4.4;
+    player.x += dir * 4.4 * spd;
     player.x = Math.max(12, Math.min(W - 12, player.x));
 
-    player.vy += 0.42;
-    player.y += player.vy;
+    player.vy += 0.42 * spd;
+    player.y += player.vy * spd;
 
     // 所有平台上移
-    for (const p of plats) p.y -= scrollSpeed;
+    for (const p of plats) p.y -= scrollSpeed * spd;
 
     // 碰撞：站上平台
     player.onPlat = null;
@@ -121,9 +133,20 @@
           player.onPlat = p;
           if (p.id > player.landedId) {
             player.landedId = p.id;
+            FX.hit({x: p.x, y: p.y, w: PW, h: PH, color: '#4ade80', combo: FX.state.combo + 1});
+            FX.state.stopUntil = 0; // 下坠游戏不做顿帧，避免节奏断裂
+            // 从玩家下方出现并随平台上浮经过玩家；原来生成在脚下一瞬间就被拾取
+            Items.onScore(1, player.x, Math.min(H - 20, player.y + 70)); // 层数由 landedId 决定
             updateHud();
           }
-          if (p.type === 'spike') hurt(1);
+          if (p.type === 'spike') {
+            if (Items.take('hammer')) { // 碎石锤：砸碎当前尖刺平台
+              p.type = 'normal';
+              FX.hit({x: p.x, y: p.y, w: PW, h: PH, hue: 150, combo: FX.state.combo + 1});
+            } else if (Items.take('boots')) { // 回弹靴：自动向上弹一次
+              player.onPlat = null; player.vy = -9;
+            } else hurt(1);
+          }
           if (p.type === 'belt') player.x += p.dir * 2.4;
           break;
         }
@@ -135,10 +158,14 @@
     if (player.y - 16 < SPIKE_H) {
       player.y = SPIKE_H + 16;
       player.vy = 3;
-      hurt(1);
+      if (!Items.take('boots')) hurt(1);
     }
     // 掉出底部
-    if (player.y > H + 30) return gameOver('掉进深渊！');
+    if (player.y > H + 30) {
+      if (Items.take('boots')) { player.y = H / 2; player.vy = 0; }
+      else return gameOver('掉进深渊！');
+    }
+    FX.trail(player.x, player.y, 12);
 
     // 回收 & 生成
     plats = plats.filter(p => p.y > -PH - 10);
@@ -157,6 +184,7 @@
 
   function draw() {
     ctx.clearRect(0, 0, W, H);
+    FX.beginDraw(ctx);
     // 顶部尖刺
     ctx.fillStyle = '#dc2626';
     for (let x = 0; x < W; x += 20) {
@@ -166,8 +194,14 @@
       ctx.lineTo(x + 20, 0);
       ctx.fill();
     }
-    // 平台
+    // 平台；探照灯：危险平台描红、安全平台描绿
+    const lightOn = Items.effect('light') > 0;
     for (const p of plats) {
+      if (lightOn) {
+        ctx.strokeStyle = p.type === 'spike' ? '#f87171' : (p.type === 'belt' ? '#fbbf24' : '#4ade80');
+        ctx.lineWidth = 2;
+        ctx.strokeRect(p.x - 2, p.y - 4, PW + 4, PH + 8);
+      }
       if (p.type === 'normal') {
         ctx.fillStyle = '#4ade80';
         rr(p.x, p.y, PW, PH);
@@ -208,6 +242,10 @@
       ctx.arc(player.x + 4, player.y - 6, 2.4, 0, Math.PI * 2);
       ctx.fill();
     }
+    FX.drawTrail(ctx, 12);
+    Items.draw(ctx);
+    FX.draw(ctx);
+    FX.endDraw(ctx);
   }
 
   function rr(x, y, w, h) {
@@ -238,7 +276,7 @@
 
   document.addEventListener('keydown', e => {
     keys[e.key] = true;
-    if (e.key === ' ' && !playing) { e.preventDefault(); start(); }
+    if (e.key === ' ') { e.preventDefault(); FX.ensureAudio(); if (!playing) start(); }
   });
   document.addEventListener('keyup', e => { keys[e.key] = false; });
   const setTouch = e => {
@@ -250,7 +288,7 @@
   cv.addEventListener('touchmove', e => { e.preventDefault(); setTouch(e); }, {passive: false});
   document.addEventListener('touchend', () => { touchDir = 0; });
 
-  $('ov-btn').addEventListener('click', start);
+  $('ov-btn').addEventListener('click', () => { FX.ensureAudio(); start(); });
   reset();
   draw();
 })();

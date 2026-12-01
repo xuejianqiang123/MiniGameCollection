@@ -40,6 +40,8 @@
   .board-wrap.shake { animation: shake 0.25s; }
 </style>
 <script src="../../assets/difficulty.js"></script>
+<script src="../../assets/fx.js"></script>
+<script src="../../assets/items.js"></script>
 </head>
 <body>
 <div class="game-page">
@@ -60,7 +62,7 @@
       <button class="btn" id="ov-btn">开始游戏</button>
     </div>
   </div>
-  <p class="hint">地鼠 🐹 +1 分 · 金鼠 ✨🐹 +3 分 · 炸弹 💣 −3 分，越到后面冒头越快</p>
+  <p class="hint">地鼠 🐹 +1 分 · 金鼠 ✨🐹 +3 分 · 炸弹 💣 −3 分，越到后面冒头越快<br>道具：双倍锤 / 金鼠嗅探 / 镇静剂，按里程碑自动授予；右侧面板查看说明</p>
 </div>
 <script>
 (() => {
@@ -75,6 +77,9 @@
     hard:   {name: '极限', duration: 30, stay: 1100, stayDecay: 22, gap: 700,  gapDecay: 15, bomb: 0.12, gold: 0.15},
   });
   let score, timeLeft, playing = false, clock, spawner, holes = [], selected = 4;
+  // 共享打击感 + 道具引擎：DOM 游戏用 CSS 震屏/闪白，道具按里程碑自动授予
+  const FX = MiniGameFX.create(null, {W: 500, H: 500});
+  const Items = MiniGameItems.create(null, {W: 500, H: 500, game: 'mole'});
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
 
   for (let i = 0; i < HOLES; i++) {
@@ -109,10 +114,17 @@
     if (free.length) {
       const h = free[Math.floor(Math.random() * free.length)];
       const roll = Math.random();
-      h.type = roll < c.bomb ? 'bomb' : roll < c.bomb + c.gold ? 'gold' : 'mole';
+      // 镇静剂：3 秒内不出炸弹；金鼠嗅探：金鼠概率提升
+      const noBomb = Items.effect('sedative') > 0;
+      const goldRate = c.gold + (Items.effect('sniff') > 0 ? 0.18 : 0);
+      h.type = noBomb && roll < c.bomb ? 'mole' : roll < c.bomb ? 'bomb' : roll < c.bomb + goldRate ? 'gold' : 'mole';
       h.critter.textContent = h.type === 'bomb' ? '💣' : h.type === 'gold' ? '✨🐹' : '🐹';
+      if (h.type === 'bomb' && noBomb) h.critter.style.filter = 'grayscale(1)';
+      else h.critter.style.filter = '';
       h.el.classList.add('up');
-      const stay = Math.max(400, c.stay - (c.duration - timeLeft) * c.stayDecay);
+      // 金鼠嗅探：金鼠停留更久
+      const slowK = h.type === 'gold' && Items.effect('sniff') > 0 ? 1.45 : 1;
+      const stay = Math.max(400, c.stay - (c.duration - timeLeft) * c.stayDecay) * slowK;
       // 捕获本次冒头的代际：若中途被敲掉又重新冒头，旧回调不得影响新地鼠
       const gen = ++h.gen;
       h.timer = setTimeout(() => { if (h.gen === gen) hide(h); }, stay);
@@ -142,11 +154,30 @@
     h.type = null;
     h.el.classList.add('hit');
     if (type === 'bomb') {
-      score = Math.max(0, score - 3);
+      if (!Items.take('sedative')) score = Math.max(0, score - 3); // 镇静剂：炸弹不扣分
       $('wrap').classList.add('shake');
       setTimeout(() => $('wrap').classList.remove('shake'), 260);
+      FX.domHit(h.el, 1); // 炸弹也用 CSS 反馈
     } else {
-      score += type === 'gold' ? 3 : 1;
+      const pts = type === 'gold' ? 3 : 1;
+      FX.domHit(h.el, FX.state.combo + 1);
+      const got = Items.onScore(pts, (i % 3) * 160, Math.floor(i / 3) * 160);
+      score += got;
+      if (Items.take('doublehammer')) {
+        // 双倍锤：同时命中相邻洞最多 2 个有效目标
+        const ad = [i - 1, i + 1].filter(j => j >= 0 && j < HOLES && holes[j].type && holes[j].type !== 'bomb');
+        for (const j of ad) {
+          const hh = holes[j], extra = hh.type === 'gold' ? 3 : 1;
+          FX.domHit(hh.el, FX.state.combo + 1);
+          hide(hh);
+          score += extra;
+        }
+      }
+      // 里程碑：每 10 分自动授予一件道具（DOM 游戏无实体道具）
+      if (Math.floor(score / 10) > Math.floor((score - pts) / 10)) {
+        const kinds = ['doublehammer', 'sniff', 'sedative'];
+        Items.grant(kinds[Math.floor(Math.random() * kinds.length)]);
+      }
     }
     $('score').textContent = score;
     clearTimeout(h.fxTimer);
@@ -164,6 +195,7 @@
     const duration = Diff.cfg().duration;
     score = 0;
     timeLeft = duration;
+    FX.reset(); Items.reset();
     playing = true;
     $('score').textContent = '0';
     $('time').textContent = duration + 's';
@@ -171,6 +203,7 @@
     holes.forEach(hide);
     paintSelected();
     clock = setInterval(() => {
+      FX.tick();
       timeLeft--;
       $('time').textContent = timeLeft + 's';
       if (timeLeft <= 0) end();
@@ -193,6 +226,7 @@
   }
 
   document.addEventListener('keydown', e => {
+    if (e.key === ' ' || e.key === 'Enter') FX.ensureAudio();
     if (!playing) return;
     const k = e.key;
     if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' '].includes(k)) e.preventDefault();
@@ -204,7 +238,7 @@
     else if (/^[1-9]$/.test(k)) { selected = +k - 1; paintSelected(); whack(selected); }
   });
 
-  $('ov-btn').addEventListener('click', start);
+  $('ov-btn').addEventListener('click', () => { FX.ensureAudio(); start(); });
 })();
 </script>
 <script src="../../assets/ble.js"></script>

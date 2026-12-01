@@ -28,9 +28,11 @@
       <button class="btn" id="ov-btn">开始游戏</button>
     </div>
   </div>
-  <p class="hint">每穿过一组管道 +1 分，撞到管道或地面就结束</p>
+  <p class="hint">每穿过一组管道 +1 分，撞到管道或地面就结束<br>道具：羽毛缓冲 / 顺风 / 节拍线，右侧面板查看说明（可在面板关闭道具体验原版）</p>
 </div>
 <script src="../../assets/difficulty.js"></script>
+<script src="../../assets/fx.js"></script>
+<script src="../../assets/items.js"></script>
 <script>
 (() => {
   const W = 420, H = 600, GROUND = 64;
@@ -45,6 +47,10 @@
     hard:   {name: '极限', gap: 158, speed: 2.6, gravity: 0.42, flap: -7.2, interval: 95},
   });
   let bird, pipes, score, playing = false, dead = false, raf, frame;
+  // 共享打击感 + 道具引擎；道具随管道左移，由小鸟接取
+  const FX = MiniGameFX.create(cv, {W, H, trailColor: '250,204,21'});
+  const Items = MiniGameItems.create(cv, {W, H, game: 'flappy'});
+  Items.configure({dropRate: 0, dropLife: 9000}); // 原作极简：道具稀少，只按里程碑投放
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
 
   function reset() {
@@ -53,6 +59,7 @@
     score = 0;
     frame = 0;
     dead = false;
+    FX.reset(); Items.reset();
     $('score').textContent = 0;
   }
 
@@ -63,9 +70,14 @@
 
   function step() {
     frame++;
+    // 顿帧期间只重绘，不推进物理
+    const tf = FX.tick();
+    if (tf.stopped) { draw(); raf = requestAnimationFrame(step); return; }
     const c = Diff.cfg();
-    bird.vy += c.gravity;
-    bird.y += bird.vy;
+    const u = Items.update({x: bird.x - bird.r, y: bird.y - bird.r, w: bird.r * 2, h: bird.r * 2}, {fall: 0, driftX: -c.speed * tf.timeScale});
+    const spd = tf.timeScale;
+    bird.vy += c.gravity * spd * (Items.effect('tailwind') > 0 ? 0.8 : 1); // 顺风：重力减弱
+    bird.y += bird.vy * spd;
     bird.rot = Math.max(-0.5, Math.min(1.2, bird.vy / 10));
 
     if (frame % c.interval === 0) {
@@ -73,26 +85,39 @@
       pipes.push({x: W + PIPE_W, top, gap: c.gap, passed: false});
     }
     for (const p of pipes) {
-      p.x -= c.speed;
+      p.x -= c.speed * spd;
       if (!p.passed && p.x + PIPE_W < bird.x - bird.r) {
         p.passed = true;
-        score++;
+        // 穿管命中：保留震屏/闪白/升调/碎片，顿帧会让飞行节奏断裂故跳过
+        FX.hit({x: p.x, y: p.top, w: PIPE_W, h: c.gap, hue: 120, combo: FX.state.combo + 1});
+        FX.state.stopUntil = 0;
+        // 从右侧进入随管道左移飞向小鸟；原来生成在小鸟身上会瞬间拾取，看不见道具
+        score += Items.onScore(1, W - 30, bird.y);
+        if (score % 3 === 0) Items.dropAt(W - 30, bird.y); // 每 3 分从右侧投放一件
         $('score').textContent = score;
       }
     }
     pipes = pipes.filter(p => p.x > -PIPE_W - 10);
 
     // 碰撞
-    if (bird.y + bird.r > H - GROUND || bird.y - bird.r < 0) return gameOver();
+    if (bird.y + bird.r > H - GROUND || bird.y - bird.r < 0) {
+      if (!Items.take('feather')) return gameOver(); // 羽毛缓冲：擦碰不死
+      bird.y = Math.max(bird.r + 4, bird.y - 20); bird.vy = c.flap;
+    }
     for (const p of pipes) {
       if (bird.x + bird.r > p.x && bird.x - bird.r < p.x + PIPE_W &&
-          (bird.y - bird.r < p.top || bird.y + bird.r > p.top + p.gap)) return gameOver();
+          (bird.y - bird.r < p.top || bird.y + bird.r > p.top + p.gap)) {
+        if (!Items.take('feather')) return gameOver();
+        p.passed = true; bird.y = Math.max(bird.r + 4, bird.y - 20); bird.vy = c.flap;
+      }
     }
+    FX.trail(bird.x, bird.y, bird.r);
     draw();
     raf = requestAnimationFrame(step);
   }
 
   function draw() {
+    FX.beginDraw(ctx);
     // 天空
     const sky = ctx.createLinearGradient(0, 0, 0, H);
     sky.addColorStop(0, '#0ea5e9');
@@ -113,6 +138,17 @@
     ctx.fillRect(0, H - GROUND, W, GROUND);
     ctx.fillStyle = '#a3e635';
     ctx.fillRect(0, H - GROUND, W, 10);
+    if (Items.effect('beatline') > 0) {
+      // 节拍线：管道缺口中心的细虚线，只辅助高度判断
+      ctx.save();
+      ctx.strokeStyle = 'rgba(251,191,36,0.85)'; ctx.lineWidth = 1.5; ctx.setLineDash([6, 6]);
+      for (const p of pipes) {
+        if (p.x < -PIPE_W || p.x > W) continue;
+        const y = p.top + p.gap / 2;
+        ctx.beginPath(); ctx.moveTo(p.x - 6, y); ctx.lineTo(p.x + PIPE_W + 6, y); ctx.stroke();
+      }
+      ctx.restore();
+    }
     // 小鸟
     ctx.save();
     ctx.translate(bird.x, bird.y);
@@ -134,6 +170,10 @@
     ctx.ellipse(-4, 3, 7, 5, -0.4, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
+    FX.drawTrail(ctx, bird.r);
+    Items.draw(ctx);
+    FX.draw(ctx);
+    FX.endDraw(ctx);
   }
 
   function gameOver() {
@@ -162,6 +202,7 @@
   document.addEventListener('keydown', e => {
     if (e.key === ' ') {
       e.preventDefault();
+      FX.ensureAudio();
       playing ? flap() : start();
     }
   });
@@ -170,7 +211,7 @@
     playing ? flap() : start();
   });
 
-  $('ov-btn').addEventListener('click', start);
+  $('ov-btn').addEventListener('click', () => { FX.ensureAudio(); start(); });
   reset();
   draw();
 })();

@@ -3,7 +3,8 @@
  * 引入方式：<script src=".../assets/ble.js"></script>（放 </body> 前）
  * 所有页面（游戏大厅 + 各小游戏）自动注入左侧 BLE 工具栏：
  *   ① BLE 连接（扫描/连接/断开，仅订阅 0xA101 通知，绝不向设备写命令）
- *   ② 拨片直连 + 按键映射（A/B×上下→↑↓←→；另可自定义字节条件→按键，规则存 localStorage）
+ *   ② 拨片直连 + 指板直连 + 按键映射（拨片 A/B×上下→游戏键；指板 12×3 电平快照→按下沿→动作键；
+ *      进入游戏自动套用该游戏预设，另可自定义字节条件→按键，规则存 localStorage）
  *   ③ 解析结果（noti_* 通知，分类固定槽位覆盖刷新）
  *
  * 拨片判据（对齐 C2/Neo 固件 pick_check.c，阈值见 mod_config.h）：
@@ -21,24 +22,30 @@
  * 加密区 [taglen][tag][value] 用 key[i%k] ^ iv[i%iv] 循环 XOR；
  * 帧尾 crc16（小端，加密后计算）覆盖加密区。
  *
- * 密钥：源码不硬编码。侧栏输入 MGK1. 密文 + 口令（WebCrypto PBKDF2 + AES-GCM 解密），
- *   可选「记住此设备」存 localStorage 避免每次输入；密文可用侧栏自带工具由明文 key 本机生成。
- *   会话授权 72 小时到期：到期清空内存中的 bleKey，需重新点「解锁」才继续解密；
- *   密文与口令只存本机 localStorage，脚本无任何网络上传。
+ * 密钥：源码不硬编码 BLE key。固定口令 liberlive（源码可见，仅作 KDF 盐，不提供保密性），
+ *   侧栏只需粘贴 MGK2. 密文（WebCrypto PBKDF2 + AES-GCM 解密）；密文内含发放时间戳（加密保护，
+ *   不可篡改），授权 72 小时从生成时刻起算，重复点「解锁」不续期；到期清空内存 key 与本机
+ *   localStorage，必须重新找管理员要新密文。脚本无任何网络上传。
  *
  * 对外 API：
  *   window.MiniGameBLE.connected / .deviceName / .toggle()
  *   window 事件：'ble-connection-state' {connected,name}｜'ble-notice' {tag,text,bytes}（含映射命中信息）
  *   'ble-pick' {channel:'A'|'B', dir:'up'|'down', key, label}（拨片直连命中，游戏可直接订阅）
+ *   window.MiniGameBLE.fretEnabled / .fretState / .fretPreset()
+ *   'ble-fret' {row,col,value,key,label}（指板按键按下沿，游戏可直接订阅）
+ *   'ble-strum' {row,root,bytes,source:'chord'|'event4'}（真拨弦，来自 noti_chord / noti_event(type=4)）
+ *   'ble-music-info' {key,bpm,volume,battery}（来自 noti_basic，调性/BPM 节流 200ms）
+ *   注意：noti_chord 仅确认 [0]=row / [2]=root，未公开的字节一律原样带出不臆造字段。
  * ===================================================================== */
 'use strict';
 
 /* ---------- 密钥（运行时注入）与常量 ---------- */
 const KEY_STORE = 'mgble.secret.v1';
-const KEY_PREFIX = 'MGK1.';
-const AUTH_TTL_MS = 72 * 60 * 60 * 1000;  // 会话授权有效期 72 小时
+const KEY_PASSWORD = 'liberlive';  // 固定口令（源码公开，仅作密文派生盐，不提供保密性）
+const KEY_PREFIX = 'MGK2.';  // 密文内含发放时间戳；MGK1. 无此字段，已不支持
+const AUTH_TTL_MS = 72 * 60 * 60 * 1000;  // 授权有效期 72 小时，从密文生成时刻起算
 let bleKey = null;        // 运行时解密出的 12 字节 key；未解锁/已过期时为 null
-let keyUnlockedAt = 0;    // 本次解锁时间戳，用于 72h 到期检查
+let keyUnlockedAt = 0;    // 密文内嵌的发放时间戳，用于 72h 到期检查（每次解锁都从密文解出，不被点击重置）
 const BLE_SERVICE_UUID = 0x00FF;
 const BLE_NOTIFY_UUID = 0xA101;  // 设备→主机 通知（notify-only，唯一订阅对象）
 const BLE_NAME_PREFIX = 'LiberLive';
@@ -74,19 +81,28 @@ async function deriveAesKey(pwd, salt) {
     base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
   );
 }
-async function encryptKey(plainKey, pwd) {
-  if (!pwd) throw new Error('口令不能为空');
+// 密文 = salt(16) + iv(12) + AES-GCM( key(12) + issuedAt(8, ms 大端) )
+// issuedAt 在加密区内，对方拿到密文+口令也无法篡改；每次解锁都解出同一时间戳，无法靠点按钮续期
+async function encryptKey(plainKey) {
+  const pwd = KEY_PASSWORD;  // 固定口令，无需用户输入
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const aes = await deriveAesKey(pwd, salt);
-  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aes, plainKey));
+  const issued = Date.now();
+  const payload = new Uint8Array(20);
+  payload.set(plainKey, 0);
+  const big = BigInt(issued);
+  for (let i = 0; i < 8; i++) payload[12 + i] = Number((big >> BigInt(8 * (7 - i))) & 0xFFn);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aes, payload));
   const blob = new Uint8Array(16 + 12 + ct.length);
   blob.set(salt, 0); blob.set(iv, 16); blob.set(ct, 28);
   return KEY_PREFIX + b64uEncode(blob);
 }
-async function decryptKey(enc, pwd) {
-  if (!enc || enc.indexOf(KEY_PREFIX) !== 0) throw new Error('密文需以 MGK1. 开头');
-  if (!pwd) throw new Error('请输入解密口令');
+async function decryptKey(enc) {
+  const pwd = KEY_PASSWORD;  // 固定口令，无需用户输入
+  if (typeof enc !== 'string') throw new Error('密文格式不对');
+  if (enc.indexOf('MGK1.') === 0) throw new Error('旧版密文无期限字段，请重新联系管理员获取 MGK2. 密文');
+  if (enc.indexOf(KEY_PREFIX) !== 0) throw new Error('密文需以 MGK2. 开头');
   const blob = b64uDecode(enc.slice(KEY_PREFIX.length));
   if (blob.length < 40) throw new Error('密文长度不足');
   const salt = blob.slice(0, 16);
@@ -94,8 +110,10 @@ async function decryptKey(enc, pwd) {
   const ct = blob.slice(28);
   const aes = await deriveAesKey(pwd, salt);
   const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, aes, ct));
-  if (plain.length !== 12) throw new Error('解密结果不是 12 字节 key');
-  return plain;
+  if (plain.length !== 20) throw new Error('密文格式不对（应为 key+时间戳）');
+  let big = 0n;
+  for (let i = 0; i < 8; i++) big = (big << 8n) | BigInt(plain[12 + i]);
+  return { key: plain.slice(0, 12), issuedAt: Number(big) };
 }
 
 /* ---------- CRC（与 firmware 一致） ---------- */
@@ -292,6 +310,105 @@ function parseStrElemList(b) {
  */
 const NOTI_KEY_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
+/* ---------- 指板按键语义（与固件 fboard_remote_events.c:50-63 对齐） ----------
+ * C2 / U1 模拟量：按下=0，释放=255（板侧已按阈值归一）；
+ * C2 Neo 开关量：按下=1，释放=0。
+ * 因此"释放基线"必须实测推断，不能写死 FF=未按。
+ * noti_frets 是 36 键电平快照而非按键事件，需 Web 端自行做边沿检测。
+ */
+const FRET_STORE = 'mgble.fret.v1';
+const FRET_KEYS = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', 'w', 'a', 's', 'd', 'p', 'Enter', '1', '2', '3', '4'];
+const FRET_PRESETS = {
+  snake:      {'1-1':'ArrowUp', '2-1':'ArrowDown', '3-1':'ArrowLeft', '4-1':'ArrowRight'},
+  tetris:     {'1-1':'ArrowLeft', '2-1':'ArrowRight', '3-1':'ArrowUp', '4-1':'ArrowDown', '5-1':' '},
+  breakout:   {'1-1':'ArrowLeft', '1-2':'ArrowRight', '2-1':'ArrowUp'},
+  mole:       {'1-1':'1', '1-2':'2', '1-3':'3', '2-1':'4', '2-2':'5', '2-3':'6', '3-1':'7', '3-2':'8', '3-3':'9'},
+  plane:      {'1-1':'ArrowUp', '2-1':'ArrowDown', '3-1':'ArrowLeft', '4-1':'ArrowRight'},
+  flappy:     {'1-1':' '},
+  dino:       {'1-1':'ArrowUp'},
+  pianotiles: {'1-1':'d', '2-1':'f', '3-1':'j', '4-1':'k'},
+  jumpjump:   {'1-1':' '},
+  down100:    {'1-1':'ArrowLeft', '2-1':'ArrowRight'},
+  racing:     {'1-1':'ArrowLeft', '2-1':'ArrowRight'},
+  simon:      {'1-1':'1', '1-2':'2', '2-1':'3', '2-2':'4'},
+};
+let fretCfg = { on: true, polarity: 'auto', thr: 1, keys: {}, done: {} };
+const fretLearn = { counts: null, frames: 0, baseline: null };
+const fretPrev = new Uint8Array(36);
+const fretLast = new Float64Array(36);
+
+function fretGameKey() {
+  const m = /\/games\/([^/]+)\//.exec(location.pathname || '');
+  return m ? m[1] : '';
+}
+function fretRules() {
+  const g = fretGameKey();
+  return fretCfg.keys[g] || {};
+}
+// 首次进入某游戏自动载入推荐指板映射；用户清空/改过后不再覆盖
+function ensureFretPreset() {
+  const g = fretGameKey();
+  if (!g || !FRET_PRESETS[g]) return;
+  if (!fretCfg.keys) fretCfg.keys = {};
+  if (!fretCfg.done) fretCfg.done = {};
+  if (fretCfg.done[g]) return;
+  // 老配置已有映射时视作用户自定义，保留但不重复套用预设
+  if (fretCfg.keys[g] && Object.keys(fretCfg.keys[g]).length) {
+    fretCfg.done[g] = true;
+    saveFretCfg();
+    return;
+  }
+  fretCfg.keys[g] = Object.assign({}, FRET_PRESETS[g]);
+  fretCfg.done[g] = true;
+  saveFretCfg();
+}
+// 迁移：打砖块指板发射键由空格改为 ↑
+function migrateBreakoutFret() {
+  const rules = fretCfg.keys && fretCfg.keys.breakout;
+  if (rules && rules['2-1'] === ' ') {
+    rules['2-1'] = 'ArrowUp';
+    saveFretCfg();
+  }
+}
+function loadFretCfg() {
+  try {
+    const raw = (typeof localStorage !== 'undefined') ? localStorage.getItem(FRET_STORE) : null;
+    const o = raw ? JSON.parse(raw) : null;
+    if (!o || typeof o !== 'object') return;
+    fretCfg.on = o.on !== false;
+    fretCfg.polarity = (o.polarity === 'low' || o.polarity === 'high') ? o.polarity : 'auto';
+    fretCfg.thr = Number.isFinite(+o.thr) ? Math.max(1, Math.min(255, +o.thr)) : 1;
+    if (o.keys && typeof o.keys === 'object') fretCfg.keys = o.keys;
+    if (o.done && typeof o.done === 'object') fretCfg.done = o.done;
+  } catch (e) { /* 隐私模式忽略 */ }
+}
+function saveFretCfg() {
+  try { localStorage.setItem(FRET_STORE, JSON.stringify(fretCfg)); } catch (e) {}
+}
+// 释放基线：auto 模式累计前 10 帧的众数；低电平型基线≈255，高电平型基线≈0
+function fretBaseline(bytes) {
+  if (fretCfg.polarity === 'low') return 255;
+  if (fretCfg.polarity === 'high') return 0;
+  if (fretLearn.baseline !== null) return fretLearn.baseline;
+  if (!fretLearn.counts) fretLearn.counts = new Map();
+  for (let r = 0; r < 12; r++) for (let c = 0; c < 3; c++) {
+    const v = bytes[1 + r * 3 + c];
+    if (v === undefined) continue;
+    fretLearn.counts.set(v, (fretLearn.counts.get(v) || 0) + 1);
+  }
+  if (++fretLearn.frames >= 10) {
+    let best = 0, n = -1;
+    fretLearn.counts.forEach((cnt, v) => { if (cnt > n) { n = cnt; best = v; } });
+    fretLearn.baseline = best;
+  }
+  return fretLearn.baseline;
+}
+function fretPressed(v, baseline) {
+  if (v === undefined || baseline === null) return false;
+  // 低电平按下：基线 - 当前值 ≥ 阈值；高电平按下：当前值 - 基线 ≥ 阈值
+  return baseline > 127 ? (baseline - v >= fretCfg.thr) : (v - baseline >= fretCfg.thr);
+}
+
 function describeNotify(tag, bytes) {
   if (!bytes || !bytes.length) return null;
   let labels = null;
@@ -314,9 +431,14 @@ function describeNotify(tag, bytes) {
     labels.push('BPM');
     for (let s = 0; s < 6; s++) labels.push('弦' + (s + 1));
     const keys = [];
+    const baseline = fretLearn.baseline !== null ? fretLearn.baseline
+      : (fretCfg.polarity === 'high' ? 0 : fretCfg.polarity === 'low' ? 255 : null);
     for (let r = 0; r < 12; r++) for (let c = 0; c < 3; c++) {
       const v = bytes[1 + r * 3 + c];
-      if (v !== undefined && v !== 0xff && v !== 0) keys.push((r + 1) + '-' + (c + 1) + ':' + v.toString(16).padStart(2, '0'));
+      const pressed = baseline === null
+        ? (v !== undefined && v !== 0xff && v !== 0) // 自动学习未完成时的兼容回退
+        : fretPressed(v, baseline);
+      if (pressed) keys.push((r + 1) + '-' + (c + 1) + ':' + v.toString(16).padStart(2, '0'));
     }
     const strs = [];
     for (let s = 0; s < 6; s++) {
@@ -324,8 +446,14 @@ function describeNotify(tag, bytes) {
       if (v !== undefined && v !== 0xff && v !== 0) strs.push((s + 1) + ':' + v.toString(16).padStart(2, '0'));
     }
     rows.push(['旋钮/BPM', String(bytes[0]) + ' / ' + String(bytes[37])]);
-    rows.push(['按键(FF=未按)', keys.length ? keys.slice(0, 4).join(' ') : '全未按']);
+    rows.push(['按键(基线' + (baseline === null ? '学习中' : baseline) + ')', keys.length ? keys.slice(0, 4).join(' ') : '全未按']);
     rows.push(['琴弦(FF=未按)', strs.length ? strs.join(' ') : '全未按']);
+  } else if (tag === 'noti_chord') {
+    // 只标注已确认字段，其余留空，避免把未公开字节误读成 pickid
+    labels = ['弦/行', '保留', '根音'];
+    for (let i = 3; i < 64; i++) labels.push('');
+    rows.push(['真拨弦', 'row=' + String(bytes[0]) + ' · root=' + String(bytes[2])]);
+    rows.push(['说明', '已派发 ble-strum；[1] 及 [3:] 未公开，原样保留']);
   } else if (tag === 'noti_basic') {
     labels = ['调性', 'BPM', '音量', '电量', '模式'];
     for (let k = 0; k < 6; k++) labels.push('保留');
@@ -556,6 +684,12 @@ const MGBLE_CSS = `
 #mgble-bar .pick-tune{display:flex;align-items:center;gap:5px;font-size:.82rem;color:#94a3b8;margin-bottom:5px;}
 #mgble-bar .pick-tune .mginput{width:46px;padding:3px 5px;font-size:.82rem;}
 #mgble-bar .pick-status{color:#7dd3fc;font-size:.82rem;font-family:ui-monospace,Consolas,monospace;min-height:1.2em;word-break:break-all;}
+#mgble-bar .fret-rules{display:flex;flex-wrap:wrap;gap:4px;margin:6px 0;}
+#mgble-bar .fret-rule{display:flex;align-items:center;gap:4px;background:#16243a;border:1px solid #2b3d55;border-radius:6px;padding:2px 5px;font-size:.8rem;color:#e2e8f0;}
+#mgble-bar .fret-rule button{padding:1px 5px;font-size:.75rem;}
+#mgble-bar .fret-empty{color:#64748b;font-size:.8rem;}
+#mgble-bar .fret-add{display:flex;align-items:center;gap:4px;font-size:.82rem;color:#94a3b8;margin-bottom:5px;}
+#mgble-bar .fret-add .mgselect{width:70px;flex:none;padding:3px 4px;font-size:.8rem;}
 .mgble-fab{position:fixed;left:12px;bottom:12px;z-index:201;width:44px;height:44px;border-radius:12px;border:1px solid #334155;display:none;
   background:#1e293b;color:#38bdf8;font-size:1.25rem;cursor:pointer;box-shadow:0 6px 18px rgba(2,6,23,.5);}
 .mgble-backdrop{position:fixed;inset:0;background:rgba(2,6,23,.55);z-index:199;}
@@ -585,8 +719,7 @@ const MGBLE_HTML = `
       <div id="bleStatus" class="ble-status">点击扫描连接</div>
       <div class="ble-key-box">
         <div class="ble-key-title">🔑 密钥（运行时输入，源码不含）</div>
-        <input id="bleKeyEnc" class="mginput-key" type="text" placeholder="粘贴 MGK1. 开头的密文" spellcheck="false">
-        <input id="bleKeyPwd" class="mginput-key" type="password" placeholder="解密口令">
+        <input id="bleKeyEnc" class="mginput-key" type="text" placeholder="粘贴 MGK2. 开头的密文" spellcheck="false">
         <div class="btn-row">
           <button id="btnKeyUnlock" class="mgbtn tiny">解锁</button>
           <label class="key-remember"><input id="keyRemember" type="checkbox"> 记住此设备</label>
@@ -596,8 +729,7 @@ const MGBLE_HTML = `
         <details class="key-gen">
           <summary>如何生成密文？（明文只在本机处理）</summary>
           <input id="keyGenPlain" class="mginput-key" type="text" placeholder="明文 key：24 位 hex" spellcheck="false">
-          <input id="keyGenPwd" class="mginput-key" type="password" placeholder="设置口令">
-          <button id="btnKeyGen" class="mgbtn tiny">生成密文</button>
+          <button id="btnKeyGen" class="mgbtn tiny">生成密文（口令固定 liberlive）</button>
           <div id="keyGenOut" class="key-out"></div>
         </details>
       </div>
@@ -606,7 +738,7 @@ const MGBLE_HTML = `
         <button id="btnBleConnect" class="mgbtn">扫描连接</button>
         <button id="btnBleDisconnect" class="mgbtn danger hidden">断开</button>
       </div>
-      <p class="ble-hint">LiberLive C/U 系列 · 服务 0x00FF · 仅订阅 0xA101 通知（不向设备写命令）</p>
+      <p class="ble-hint">LiberLive C/U 系列 · 服务 0x00FF · 仅订阅 0xA101 通知</p>
     </section>
 
     <section class="mgble-card">
@@ -623,7 +755,16 @@ const MGBLE_HTML = `
         <div class="pick-tune"><label><input id="pickRevA" type="checkbox"> A 反向</label><label><input id="pickRevB" type="checkbox"> B 反向</label></div>
         <div id="pickStatus" class="pick-status">等待 noti_picks…</div>
       </div>
-      <p class="ble-hint">A/B 拨片的上下拨动 → 方向键，从角度变化自动判向（固件同款判据）。<b>阈值调小=更灵敏，调大=更抗抖</b>；哪个拨片上下识别反了，就单独勾选它的「A 反向 / B 反向」。</p>
+      <div id="fretDrive" class="pick-drive">
+        <div class="pick-head">🎹 指板直连 <label class="pd-toggle"><input id="fretOn" class="pd-on" type="checkbox" checked> 启用</label></div>
+        <div class="pick-tune"><span>极性</span><select id="fretPolarity" class="mgselect"><option value="auto">自动识别</option><option value="low">低电平按下</option><option value="high">高电平按下</option></select><span>阈值</span><input id="fretThr" class="mginput" type="number" min="1" max="255" value="1"></div>
+        <div class="pick-tune"><button id="fretPreset" class="mgbtn tiny">载入本游戏推荐</button><button id="fretClear" class="mgbtn ghost tiny">清空</button></div>
+        <div id="fretRules" class="fret-rules"></div>
+        <div class="fret-add"><select id="fretAddRow" class="mgselect"></select><select id="fretAddCol" class="mgselect"></select><select id="fretAddKey" class="mgselect"></select><button id="fretAdd" class="mgbtn tiny">添加</button></div>
+        <div id="fretStatus" class="pick-status">等待 noti_frets…</div>
+      </div>
+      <p class="ble-hint">A/B 拨片的上下拨动 → 游戏按键，从角度变化自动判向（固件同款判据）。<b>进入游戏自动套用本游戏预设</b>（打砖块：A↑/A↓ 移动挡板，B↑/B↓ 按 ↑ 发射），下拉框可随时改；阈值调小=更灵敏，调大=更抗抖；哪个拨片上下识别反了，就单独勾选它的「A 反向 / B 反向」。</p>
+      <p class="ble-hint">指板 12×3 按键上报的是<b>电平快照</b>而非按下事件，此处自动学习释放基线（C2 释放 255 / Neo 释放 0）并检测按下沿。<b>进入游戏自动套用本游戏指板预设</b>，拨片负责方向，指板负责动作键（空格 / DFJK / 数字）。</p>
       <div id="mgble-maplist" class="map-list"></div>
       <div class="map-add">
         <select id="mapTag" class="mgselect">
@@ -943,7 +1084,26 @@ function renderMapList() {
 const PICK_STORE = 'mgble.pick.v1';
 const PICK_KEYS = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', 'w', 'a', 's', 'd', 'p', 'Enter', '1', '2', '3', '4'];
 const PICK_DEFAULT = { Au: 'ArrowUp', Ad: 'ArrowDown', Bu: 'ArrowLeft', Bd: 'ArrowRight' };
-let pickCfg = { on: true, ang: 8, vel: 50, revA: false, revB: false, keys: Object.assign({}, PICK_DEFAULT) };
+// 按游戏自动套用的拨片预设：优先保证「移动 + 动作」两类输入都可用。
+// 打砖块：A 控挡板，B 任意方向都发 ↑ 发射；其余游戏按各自主要操作分配四个拨片事件。
+const PICK_PRESETS = {
+  snake:      Object.assign({}, PICK_DEFAULT),
+  tetris:     Object.assign({}, PICK_DEFAULT),
+  breakout:   { Au: 'ArrowLeft', Ad: 'ArrowRight', Bu: 'ArrowUp', Bd: 'ArrowUp' },
+  mole:       { Au: 'ArrowUp', Ad: 'ArrowDown', Bu: 'ArrowLeft', Bd: ' ' },
+  plane:      Object.assign({}, PICK_DEFAULT),
+  flappy:     { Au: ' ', Ad: ' ', Bu: ' ', Bd: ' ' },
+  dino:       { Au: 'ArrowUp', Ad: 'ArrowUp', Bu: 'ArrowUp', Bd: 'ArrowUp' },
+  pianotiles: { Au: 'd', Ad: 'f', Bu: 'j', Bd: 'k' },
+  jumpjump:   { Au: ' ', Ad: ' ', Bu: ' ', Bd: ' ' },
+  down100:    { Au: 'ArrowLeft', Ad: 'ArrowRight', Bu: 'ArrowDown', Bd: 'ArrowDown' },
+  racing:     { Au: 'ArrowLeft', Ad: 'ArrowRight', Bu: 'ArrowDown', Bd: 'ArrowDown' },
+  simon:      { Au: '1', Ad: '2', Bu: '3', Bd: '4' },
+};
+let pickCfg = {
+  on: true, ang: 8, vel: 50, revA: false, revB: false,
+  keys: Object.assign({}, PICK_DEFAULT), gameKeys: {}, gamesDone: {}
+};
 const pickCh = [null, null];
 
 function pickNum(v, lo, hi, def) {
@@ -961,11 +1121,43 @@ function f32le(bytes, off) {
   const v = dv.getFloat32(0, true);
   return Number.isFinite(v) ? v : null;
 }
+function pickGameKey() { return fretGameKey(); }
+// 当前页面生效的拨片映射：优先用本游戏映射，首页用通用映射
+function activePickKeys() {
+  const g = pickGameKey();
+  return (g && pickCfg.gameKeys && pickCfg.gameKeys[g]) || pickCfg.keys;
+}
+// 首次进入某游戏时套用推荐映射；已保存过（含用户手动改过）则不再覆盖
+function ensurePickPreset() {
+  const g = pickGameKey();
+  if (!g) return;
+  if (!pickCfg.gameKeys) pickCfg.gameKeys = {};
+  if (!pickCfg.gamesDone) pickCfg.gamesDone = {};
+  if (pickCfg.gamesDone[g]) return;
+  if (pickCfg.gameKeys[g]) { pickCfg.gamesDone[g] = true; savePickCfg(); return; }
+  const preset = PICK_PRESETS[g];
+  if (!preset) return;
+  pickCfg.gameKeys[g] = Object.assign({}, preset);
+  pickCfg.gamesDone[g] = true;
+  savePickCfg();
+}
+// 迁移：打砖块发射键由空格改为 ↑，已保存的旧预设同步更新
+function migrateBreakoutPick() {
+  const keys = pickCfg.gameKeys && pickCfg.gameKeys.breakout;
+  if (!keys) return;
+  let changed = false;
+  for (const k of ['Bu', 'Bd']) {
+    if (keys[k] === ' ') { keys[k] = 'ArrowUp'; changed = true; }
+  }
+  if (changed) savePickCfg();
+}
 function loadPickCfg() {
   try {
     const raw = localStorage.getItem(PICK_STORE);
     const o = raw ? JSON.parse(raw) : null;
     if (!o || typeof o !== 'object') return;
+    pickCfg.gameKeys = (o.gameKeys && typeof o.gameKeys === 'object') ? o.gameKeys : {};
+    pickCfg.gamesDone = (o.gamesDone && typeof o.gamesDone === 'object') ? o.gamesDone : {};
     pickCfg.on = o.on !== false;
     pickCfg.ang = pickNum(o.ang, 2, 90, 8);
     pickCfg.vel = pickNum(o.vel, 10, 500, 50);
@@ -993,7 +1185,7 @@ function resetPickState() {
 }
 function firePick(ch, dir) {
   const id = ch === 0 ? (dir > 0 ? 'Ad' : 'Au') : (dir > 0 ? 'Bd' : 'Bu');
-  const key = pickCfg.keys[id];
+  const key = activePickKeys()[id];
   if (!key) return;
   fireKey(key);
   const label = KEY_LABEL[key] || key;
@@ -1057,13 +1249,27 @@ function feedPickDriver(tag, bytes) {
 
 function initPickUI() {
   loadPickCfg();
+  migrateBreakoutPick();
+  ensurePickPreset();
+  const g = pickGameKey();
   ['pickAu', 'pickAd', 'pickBu', 'pickBd'].forEach((id) => {
     const sel = document.getElementById(id);
     if (!sel) return;
     const cfgKey = id.slice(4); // pickAu -> Au
     sel.innerHTML = PICK_KEYS.map(k => `<option value="${k}">${KEY_LABEL[k] || k}</option>`).join('');
-    sel.value = pickCfg.keys[cfgKey];
-    sel.addEventListener('change', () => { pickCfg.keys[cfgKey] = sel.value; savePickCfg(); });
+    sel.value = activePickKeys()[cfgKey];
+    sel.addEventListener('change', () => {
+      const keys = Object.assign({}, activePickKeys());
+      keys[cfgKey] = sel.value;
+      // 游戏页的改动只作用于本游戏；首页改动作用于通用映射
+      if (g) {
+        if (!pickCfg.gameKeys) pickCfg.gameKeys = {};
+        pickCfg.gameKeys[g] = keys;
+        if (!pickCfg.gamesDone) pickCfg.gamesDone = {};
+        pickCfg.gamesDone[g] = true;
+      }
+      savePickCfg();
+    });
   });
   const bind = (id, ev, fn) => { const el = document.getElementById(id); if (el) el.addEventListener(ev, fn); };
   bind('pickOn', 'change', (e) => {
@@ -1085,6 +1291,154 @@ function initPickUI() {
   const box = document.getElementById('pickDrive'); if (box) box.classList.toggle('off', !pickCfg.on);
 }
 
+/* =====================================================================
+ * 指板直连：noti_frets 的 36 键电平快照 → 按下沿 → 游戏键
+ * 固件上报的是电平而非事件，故在此做边沿检测；自动学习释放基线以兼容
+ * C2/U1（释放 255）与 Neo（释放 0）两种机型。
+ * ===================================================================== */
+function resetFretState() {
+  fretPrev.fill(0);
+  fretLearn.counts = null;
+  fretLearn.frames = 0;
+  fretLearn.baseline = null;
+  const el = document.getElementById('fretStatus');
+  if (el) el.textContent = '等待 noti_frets…';
+}
+function fireFret(row, col, val) {
+  const id = (row + 1) + '-' + (col + 1);
+  const key = fretRules()[id];
+  if (!key) return;
+  const i = row * 3 + col;
+  const now = Date.now();
+  if (now - fretLast[i] < 150) return;
+  fretLast[i] = now;
+  fireKey(key);
+  const label = KEY_LABEL[key] || key;
+  const lastEl = document.getElementById('fretLast');
+  if (lastEl) lastEl.textContent = `指板 ${id} → ${label}`;
+  dispatch('ble-fret', { row: row + 1, col: col + 1, value: val, key, label });
+}
+/* ---------------------------------------------------------------------
+ * 真拨弦 / 音乐信息事件化（只读解析，不向设备写任何命令）
+ * noti_chord 已确认布局：[0]=row(弦/行)、[2]=root(根音 0..11)，其余字节未公开；
+ * noti_event 的 type=4 为固件判定的双拨。两者都只派发已知字段 + 原始字节。
+ * ------------------------------------------------------------------- */
+const strumLast = new Map(); // 按信号独立计时，避免中间夹别的和弦时节流失效
+let lastMusicInfo = { key: null, bpm: null, volume: null, battery: null }, lastMusicInfoAt = 0;
+function fireStrum(row, root, bytes, source) {
+  const now = Date.now();
+  const sig = source + ':' + row + ':' + root;
+  // 同内容 60ms 节流：固件可能连续推同一和弦，避免一次拨弦触发多音
+  if (now - (strumLast.get(sig) || 0) < 60) return;
+  strumLast.set(sig, now);
+  dispatch('ble-strum', { row, root, bytes: Array.from(bytes || []), source });
+  const el = document.getElementById('strumStatus');
+  if (el) el.textContent = `拨弦 ${source} · row=${row} · root=${root} · ${nowStr()}`;
+}
+function feedMusicDriver(tag, bytes) {
+  if (!bytes || !bytes.length) return;
+  if (tag === 'noti_chord') {
+    if (bytes.length < 3) return;
+    fireStrum(bytes[0], bytes[2], bytes, 'chord');
+  } else if (tag === 'noti_event') {
+    if (bytes[0] !== 4) return; // 仅双拨事件承载拨弦语义，其余类型忽略
+    fireStrum(bytes[1] === undefined ? null : bytes[1],
+              bytes[2] === undefined ? null : bytes[2], bytes, 'event4');
+  } else if (tag === 'noti_basic') {
+    if (bytes.length < 2) return;
+    const now = Date.now();
+    if (now - lastMusicInfoAt < 200) return; // 高频通知限流
+    lastMusicInfoAt = now;
+    lastMusicInfo = { key: bytes[0], bpm: bytes[1], volume: bytes[2], battery: bytes[3] };
+    dispatch('ble-music-info', Object.assign({}, lastMusicInfo));
+  }
+}
+function feedFretDriver(tag, bytes) {
+  if (tag !== 'noti_frets' || !fretCfg.on || !bytes || bytes.length < 37) return;
+  const baseline = fretBaseline(bytes);
+  if (baseline === null) return; // 自动学习期不派发，避免把未按的键当按下
+  let hits = 0;
+  for (let r = 0; r < 12; r++) for (let c = 0; c < 3; c++) {
+    const i = r * 3 + c, v = bytes[1 + i];
+    if (v === undefined) continue;
+    const pressed = fretPressed(v, baseline);
+    if (pressed && !fretPrev[i]) { fireFret(r, c, v); hits++; }
+    fretPrev[i] = pressed ? 1 : 0;
+  }
+  const el = document.getElementById('fretStatus');
+  if (el) el.textContent = `基线 ${baseline} · 阈值 ${fretCfg.thr} · 本帧边沿 ${hits}`;
+}
+function sortFretIds(a, b) {
+  const [ar, ac] = a.split('-').map(Number), [br, bc] = b.split('-').map(Number);
+  return ar - br || ac - bc;
+}
+function renderFretRules() {
+  const box = document.getElementById('fretRules');
+  if (!box) return;
+  const rules = fretRules();
+  const ids = Object.keys(rules).sort(sortFretIds);
+  box.innerHTML = ids.length
+    ? ids.map(id => `<div class="fret-rule"><span>${id}</span><span>→</span><span>${KEY_LABEL[rules[id]] || rules[id]}</span><button type="button" class="mgbtn ghost tiny" data-fret-del="${id}">删</button></div>`).join('')
+    : '<div class="fret-empty">本游戏暂无映射，点「载入推荐」或手动添加</div>';
+  box.querySelectorAll('[data-fret-del]').forEach(b => b.addEventListener('click', () => {
+    delete rules[b.getAttribute('data-fret-del')];
+    const g = fretGameKey();
+    if (g) { if (!fretCfg.done) fretCfg.done = {}; fretCfg.done[g] = true; }
+    saveFretCfg();
+    renderFretRules();
+  }));
+}
+function initFretUI() {
+  loadFretCfg();
+  migrateBreakoutFret();
+  ensureFretPreset();
+  const bind = (id, ev, fn) => { const el = document.getElementById(id); if (el) el.addEventListener(ev, fn); };
+  const g = fretGameKey();
+  const preset = FRET_PRESETS[g];
+
+  const rowSel = document.getElementById('fretAddRow');
+  const colSel = document.getElementById('fretAddCol');
+  const keySel = document.getElementById('fretAddKey');
+  if (rowSel) rowSel.innerHTML = Array.from({length: 12}, (_, i) => `<option value="${i + 1}">${i + 1} 行</option>`).join('');
+  if (colSel) colSel.innerHTML = Array.from({length: 3}, (_, i) => `<option value="${i + 1}">${i + 1} 列</option>`).join('');
+  if (keySel) keySel.innerHTML = FRET_KEYS.map(k => `<option value="${k}">${KEY_LABEL[k] || k}</option>`).join('');
+
+  bind('fretOn', 'change', e => {
+    fretCfg.on = e.target.checked;
+    saveFretCfg();
+    const box = document.getElementById('fretDrive');
+    if (box) box.classList.toggle('off', !fretCfg.on);
+    if (!fretCfg.on) resetFretState();
+  });
+  bind('fretPolarity', 'change', e => { fretCfg.polarity = e.target.value; resetFretState(); saveFretCfg(); });
+  bind('fretThr', 'change', e => {
+    fretCfg.thr = Number.isFinite(+e.target.value) ? Math.max(1, Math.min(255, +e.target.value)) : 1;
+    e.target.value = fretCfg.thr;
+    saveFretCfg();
+  });
+  bind('fretPreset', 'click', () => {
+    if (!preset) { const el = document.getElementById('fretStatus'); if (el) el.textContent = '本游戏暂无推荐预设'; return; }
+    fretCfg.keys[g] = Object.assign({}, preset);
+    saveFretCfg();
+    renderFretRules();
+  });
+  bind('fretClear', 'click', () => { fretCfg.keys[g] = {}; saveFretCfg(); renderFretRules(); });
+  bind('fretAdd', 'click', () => {
+    if (!rowSel || !colSel || !keySel) return;
+    const id = rowSel.value + '-' + colSel.value;
+    if (!fretCfg.keys[g]) fretCfg.keys[g] = {};
+    fretCfg.keys[g][id] = keySel.value;
+    saveFretCfg();
+    renderFretRules();
+  });
+
+  const onEl = document.getElementById('fretOn'); if (onEl) onEl.checked = fretCfg.on;
+  const polEl = document.getElementById('fretPolarity'); if (polEl) polEl.value = fretCfg.polarity;
+  const thrEl = document.getElementById('fretThr'); if (thrEl) thrEl.value = fretCfg.thr;
+  const box = document.getElementById('fretDrive'); if (box) box.classList.toggle('off', !fretCfg.on);
+  renderFretRules();
+}
+
 // TLVC 回包/通知帧 → 结构化条目 + 事件派发（游戏可监听 ble-notice / device-reply）
 function renderReplyEntry(tag, tagBytes, text) {
   const isNoti = typeof tag === 'string' && tag.startsWith('noti_');
@@ -1104,6 +1458,12 @@ function renderReplyEntry(tag, tagBytes, text) {
   } else if (isPrintableAscii(text) && text.trim()) {
     rows = [['text', text.trim().slice(0, 200)]];
   }
+  // 输入驱动先运行：指板自动极性学习依赖逐帧采样，须在字节标注之前完成
+  if (isNoti) {
+    feedPickDriver(tag, bytes);
+    feedFretDriver(tag, bytes);
+    feedMusicDriver(tag, bytes);
+  }
   // 通知附「下标:值 / 字节含义」视图，供按键映射配置字节位置（每排 4 格：0~3 / 4~7 / …）
   // 三类主要通知按固件结构体逐字节注释；其余通知保留通用字节串。上限 64 防刷屏。
   if (isNoti && bytes.length) {
@@ -1117,7 +1477,6 @@ function renderReplyEntry(tag, tagBytes, text) {
   }
   pushEntry(title, hex, rows, isNoti ? 'noti' : '');
   if (isNoti) {
-    feedPickDriver(tag, bytes);
     const hits = applyKeyMapping(tag, bytes);
     dispatch('ble-notice', { tag, text, bytes, hits });
   } else {
@@ -1175,6 +1534,7 @@ function onDisconnected() {
   bleNotifyChar = bleServer = null;
   bleInBuf = new Uint8Array(0);
   resetPickState();
+  resetFretState();
   bleSetStatus('已断开（设备可能已被其它页面/应用占用）', '');
 }
 
@@ -1274,8 +1634,8 @@ function expireAuth() {
   keyUnlockedAt = 0;
   lastAuthMinute = -1;
   try { localStorage.removeItem(KEY_STORE); } catch (e) { /* 忽略 */ }
-  // 清空输入框与勾选，逼对方必须重新输入管理员新发的密文与口令
-  ['bleKeyEnc', 'bleKeyPwd'].forEach(id => {
+  // 清空输入框与勾选，逼对方必须重新输入管理员新发的密文
+  ['bleKeyEnc'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.value = '';
   });
@@ -1304,15 +1664,20 @@ function checkAuthExpiry() {
   expireAuth();
   return true;
 }
-async function unlockKey(enc, pwd, remember, unlockedAt) {
+async function unlockKey(enc, remember) {
   try {
-    bleKey = await decryptKey(enc, pwd);
-    // unlockedAt 仅用于刷新页面的记忆恢复：保留原点，避免反复刷新无限续期
-    keyUnlockedAt = unlockedAt || Date.now();
+    const { key, issuedAt } = await decryptKey(enc);
+    // 到期锚点来自密文内嵌的发放时间，重复点「解锁」不会重置；已过期则直接拒绝
+    if (!issuedAt || Date.now() - issuedAt >= AUTH_TTL_MS) {
+      expireAuth();
+      return false;
+    }
+    bleKey = key;
+    keyUnlockedAt = issuedAt;
     lastAuthMinute = -1;
     keyStatus(authRemainText() + (remember ? '（已记住此设备）' : ''), false);
     if (remember) {
-      try { localStorage.setItem(KEY_STORE, JSON.stringify({ enc, pwd, unlockedAt: keyUnlockedAt })); } catch (e) { /* 隐私模式忽略 */ }
+      try { localStorage.setItem(KEY_STORE, JSON.stringify({ enc })); } catch (e) { /* 隐私模式忽略 */ }
     }
     return true;
   } catch (e) {
@@ -1327,44 +1692,38 @@ function bindKeyUI() {
   const val = id => { const el = $(id); return el ? String(el.value).trim() : ''; };
 
   const unlockBtn = $('btnKeyUnlock');
-  if (unlockBtn) unlockBtn.addEventListener('click', () => unlockKey(val('bleKeyEnc'), val('bleKeyPwd'), !!($('keyRemember') && $('keyRemember').checked)));
+  if (unlockBtn) unlockBtn.addEventListener('click', () => unlockKey(val('bleKeyEnc'), !!($('keyRemember') && $('keyRemember').checked)));
   const clearBtn = $('btnKeyClear');
   if (clearBtn) clearBtn.addEventListener('click', () => {
     bleKey = null;
     keyUnlockedAt = 0;
     try { localStorage.removeItem(KEY_STORE); } catch (e) { /* 忽略 */ }
-    ['bleKeyEnc', 'bleKeyPwd', 'keyGenPlain', 'keyGenPwd', 'keyGenOut'].forEach(id => { if ($(id)) $(id).value = ''; });
+    ['bleKeyEnc', 'keyGenPlain', 'keyGenOut'].forEach(id => { if ($(id)) $(id).value = ''; });
     if ($('keyRemember')) $('keyRemember').checked = false;
     keyStatus('已清除，请重新输入密文', false);
   });
   const genBtn = $('btnKeyGen');
   if (genBtn) genBtn.addEventListener('click', async () => {
     try {
-      const enc = await encryptKey(hexToKey(val('keyGenPlain')), val('keyGenPwd'));
+      const enc = await encryptKey(hexToKey(val('keyGenPlain')));
       if ($('keyGenOut')) $('keyGenOut').textContent = enc;
       if ($('bleKeyEnc')) $('bleKeyEnc').value = enc;
-      if ($('bleKeyPwd')) $('bleKeyPwd').value = val('keyGenPwd');
       keyStatus('密文已生成并填入上方，点「解锁」即可', false);
     } catch (e) {
       if ($('keyGenOut')) $('keyGenOut').textContent = '生成失败：' + ((e && e.message) ? e.message : String(e));
     }
   });
 
-  // 本机记忆：自动回填并解锁；已超 72h 则不自动解锁，需重新点「解锁」生效
+  // 本机记忆：自动回填并解锁。到期判断只看密文内嵌时间戳（unlockKey 内部处理），
+  // localStorage 里不再存 unlockedAt，避免被本机篡改续期
   try {
     const raw = localStorage.getItem(KEY_STORE);
     if (raw) {
       const obj = JSON.parse(raw);
-      if (obj && obj.enc && obj.pwd) {
-        const at = Number(obj.unlockedAt) || 0;
-        if (at && Date.now() - at >= AUTH_TTL_MS) {
-          expireAuth();  // 到期：连同本机记忆一起清掉，必须重新输入
-        } else {
-          if ($('bleKeyEnc')) $('bleKeyEnc').value = obj.enc;
-          if ($('bleKeyPwd')) $('bleKeyPwd').value = obj.pwd;
-          if ($('keyRemember')) $('keyRemember').checked = true;
-          unlockKey(obj.enc, obj.pwd, true, at);
-        }
+      if (obj && obj.enc) {
+        if ($('bleKeyEnc')) $('bleKeyEnc').value = obj.enc;
+        if ($('keyRemember')) $('keyRemember').checked = true;
+        unlockKey(obj.enc, true);
       }
     }
   } catch (e) { keyStatus('记忆密钥读取失败，请重新输入密文', true); }
@@ -1390,6 +1749,7 @@ function bindUI() {
   loadKeyMap();
   renderMapList();
   initPickUI();
+  initFretUI();
   on('btnMapAdd', 'click', () => {
     const val = (id) => { const el = document.getElementById(id); return el ? el.value : ''; };
     keyRules.push({
@@ -1431,9 +1791,16 @@ window.MiniGameBLE = {
   get keyRules() { return keyRules.slice(); },
   reloadKeyMap: () => { loadKeyMap(); renderMapList(); },
   get pickEnabled() { return pickCfg.on; },
+  get pickKeys() { return Object.assign({}, activePickKeys()); },
   get pickState() {
     return pickCh.map((s) => s ? { angle: s.angle, pos: s.pos, vel: s.vel, trig: s.trig } : null);
   },
+  get fretEnabled() { return fretCfg.on; },
+  get fretState() {
+    return { game: fretGameKey(), baseline: fretLearn.baseline, polarity: fretCfg.polarity, rules: Object.assign({}, fretRules()) };
+  },
+  fretPreset: () => { const b = document.getElementById('fretPreset'); if (b) b.click(); },
+  get musicInfo() { return Object.assign({}, lastMusicInfo); },
   toggle: () => { const t = document.getElementById('mgble-toggle'); if (t) t.click(); },
 };
 

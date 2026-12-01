@@ -29,9 +29,11 @@
       <button class="btn" id="ov-btn">开始游戏</button>
     </div>
   </div>
-  <p class="hint">蓄力越久跳得越远；落在平台正中心可获得连击加分（×2、×4、×6…）<br>电脑可长按空格，拨片可把一键映射为空格：按一下蓄力、再按一下起跳</p>
+  <p class="hint">蓄力越久跳得越远；落在平台正中心可获得连击加分（×2、×4、×6…）<br>电脑可长按空格，拨片可把一键映射为空格：按一下蓄力、再按一下起跳<br>道具：测量尺 / 重心训练 / 弹簧底座，右侧面板查看说明</p>
 </div>
 <script src="../../assets/difficulty.js"></script>
+<script src="../../assets/fx.js"></script>
+<script src="../../assets/items.js"></script>
 <script>
 (() => {
   const W = 560, H = 480, GROUND = H - 110;
@@ -45,7 +47,12 @@
     normal: {name: '标准', gapMin: 50, gapRnd: 90,  wMin: 72, wRnd: 36, tol: 0, charge: 0.011},
     hard:   {name: '极限', gapMin: 70, gapRnd: 130, wMin: 46, wRnd: 50, tol: 3, charge: 0.014},
   });
-  let plats, playerX, camX, power, charging, jumping, jumpAnim, score, combo, playing = false, raf, dead;
+  let plats, playerX, camX, power, charging, jumping, jumpAnim, score, combo, landings, playing = false, raf, dead;
+  // 共享打击感 + 道具引擎；道具出现在下一块平台上方，落地时拾取
+  const FX = MiniGameFX.create(cv, {W, H, trailColor: '241,245,249'});
+  // 专属道具：测量尺 / 重心训练 / 弹簧底座
+  const Items = MiniGameItems.create(cv, {W, H, game: 'jumpjump'});
+  Items.configure({dropRate: 0, dropLife: 14000});
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
 
   function newPlat(prev) {
@@ -64,8 +71,9 @@
     charging = false;
     jumping = false;
     score = 0;
-    combo = 0;
+    combo = 0; landings = 0;
     dead = false;
+    FX.reset(); Items.reset();
     updateHud();
   }
 
@@ -75,9 +83,12 @@
   }
 
   function step() {
-    if (charging && power < 1) power = Math.min(1, power + Diff.cfg().charge);
+    const tf = FX.tick();
+    if (tf.stopped) { draw(); raf = requestAnimationFrame(step); return; }
+    const u = Items.update({x: playerX - 14, y: GROUND - 40, w: 28, h: 40}, {fall: 0});
+    if (charging && power < 1) power = Math.min(1, power + Diff.cfg().charge * tf.timeScale);
     if (jumping) {
-      jumpAnim.t += 1 / jumpAnim.frames;
+      jumpAnim.t += (1 / jumpAnim.frames) * tf.timeScale;
       const t = jumpAnim.t;
       playerX = jumpAnim.from + (jumpAnim.to - jumpAnim.from) * t;
       if (t >= 1) {
@@ -88,6 +99,7 @@
     }
     // 相机平滑跟随
     camX += (playerX - 120 - camX) * 0.1;
+    FX.trail(playerX, GROUND + jumpY() - 20, 12); // 跳跃拖尾
     draw();
     if (playing) raf = requestAnimationFrame(step);
   }
@@ -104,20 +116,37 @@
     const tol = Diff.cfg().tol; // 擦边容差：越大越严格
     if (playerX < left - 8 || playerX > right + 8) return die();
     if (playerX < left + tol || playerX > right - tol) return die(); // 擦边算失败
-    // 中心判定
-    if (Math.abs(playerX - target.x) < 7) {
+    // 中心判定：落中心触发完整命中反馈
+    const centerTol = Items.effect('balance') > 0 ? 14 : 7; // 重心训练：中心容差翻倍
+    if (Math.abs(playerX - target.x) < centerTol) {
       combo++;
-      score += 2 * combo;
+      FX.hit({x: target.x - target.w / 2, y: GROUND, w: target.w, h: 60,
+              color: target.color, dead: true, combo});
+      score += Items.onScore(2 * combo, target.x, GROUND);
     } else {
+      FX.hit({x: target.x - target.w / 2, y: GROUND, w: target.w, h: 60,
+              color: target.color, dead: false, combo: FX.state.combo + 1});
+      FX.state.stopUntil = 0; // 非中心不做顿帧
       combo = 0;
-      score += 1;
+      score += Items.onScore(1, target.x, GROUND);
     }
     updateHud();
     plats.push(newPlat(target));
     if (plats.length > 6) plats.shift();
+    if (++landings % 5 === 0) Items.dropAt(target.x, GROUND - 30); // 每 5 次落台定点掉落
+    // 里程碑：连击每 5 次触发一次终结慢镜
+    if (combo > 0 && combo % 5 === 0) FX.finish(null);
   }
 
   function die() {
+    if (Items.take('springbase')) {
+      // 弹簧底座：跳空时原地复活并重跳当前平台，不推进下一块
+      const target = plats[plats.length - 1];
+      playerX = target.x;
+      jumping = false;
+      FX.hit({x: target.x - target.w / 2, y: GROUND, w: target.w, h: 40, hue: 150, combo: FX.state.combo + 1});
+      return;
+    }
     dead = true;
     playing = false;
     cancelAnimationFrame(raf);
@@ -133,6 +162,7 @@
 
   function draw() {
     ctx.clearRect(0, 0, W, H);
+    FX.beginDraw(ctx);
     ctx.save();
     ctx.translate(-camX, 0);
     // 平台
@@ -167,7 +197,20 @@
       ctx.font = 'bold 22px sans-serif';
       ctx.fillText('💦', playerX - 10, GROUND + 40);
     }
+    if (Items.effect('ruler') > 0 && charging) {
+      // 测量尺：预测落点标记随蓄力实时移动
+      const pred = playerX + 40 + power * 320;
+      ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 2; ctx.setLineDash([4, 4]);
+      ctx.beginPath(); ctx.moveTo(pred, GROUND - 6); ctx.lineTo(pred, GROUND + 70); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(251,191,36,0.85)';
+      ctx.fillRect(pred - 2, GROUND + 4, 4, 52);
+    }
     ctx.restore();
+    FX.drawTrail(ctx, 12);
+    Items.draw(ctx);
+    FX.draw(ctx);
+    FX.endDraw(ctx);
     // 蓄力条
     if (charging) {
       ctx.fillStyle = '#1e293b';
@@ -200,6 +243,7 @@
   document.addEventListener('keydown', e => {
     if (e.key === ' ') {
       e.preventDefault();
+      FX.ensureAudio();
       if (!playing) { start(); return; }
       if (charging) { chargeEnd(); return; } // 第二次按下：起跳
       chargeStart();
@@ -217,7 +261,7 @@
     raf = requestAnimationFrame(step);
   }
 
-  $('ov-btn').addEventListener('click', start);
+  $('ov-btn').addEventListener('click', () => { FX.ensureAudio(); start(); });
   reset();
   draw();
 })();

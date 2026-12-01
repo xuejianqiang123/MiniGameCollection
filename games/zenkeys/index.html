@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>指弹板 Zen 琴</title>
+<link rel="stylesheet" href="../../assets/common.css">
+<style>
+  .zk-grid{display:grid;grid-template-columns:repeat(12,1fr);gap:7px;align-content:center;min-height:340px}
+  .zk-cell{aspect-ratio:1;min-height:52px;font-size:.7rem;line-height:1.1;flex-direction:column}
+  .zk-cell span{display:block;font-size:.78rem;font-weight:700;opacity:.9;margin-top:3px;color:#7dd3fc}
+  .zk-oct{grid-column:1/-1;display:flex;gap:8px;justify-content:center;margin-top:14px;color:#94a3b8;font-size:.85rem;align-items:center}
+  .zk-oct .zen-key{padding:7px 16px}
+  @media(max-width:1239px){.zk-grid{grid-template-columns:repeat(6,1fr)}.zk-cell{min-height:56px}}
+</style>
+</head>
+<body>
+<div class="game-page">
+  <div class="game-header">
+    <h1>🎹 指弹板 Zen 琴</h1>
+    <a class="back-link" href="../../">← 返回大厅</a>
+  </div>
+  <div class="hud">
+    <div class="stat"><div class="label">模式</div><div class="value" id="mode">自由弹奏</div></div>
+    <div class="stat"><div class="label">发声</div><div class="value" id="notes">0</div></div>
+    <div class="stat"><div class="label">建议音</div><div class="value" id="guideOn">关</div></div>
+  </div>
+  <p class="hint">指弹板任意键按下即响 · 键盘 D F J K 也能弹 · 无判定、无失败、无倒计时</p>
+</div>
+<script src="../../assets/zen-audio.js"></script>
+<script src="../../assets/zen-ui.js"></script>
+<script>
+(function () {
+  var Zen = MiniGameZenAudio.create();
+  var UI = MiniGameZenUI.create({
+    title: '🎹 指弹板 Zen 琴', Zen: Zen,
+    tip: '行 = 音级（锁五声音阶）· 列 = 八度（低 / 中 / 高）。同一个音怎么弹都好听；按别的键也响，不判错。'
+  });
+  var grid = document.createElement('div'); grid.className = 'zk-grid';
+  var octRow = document.createElement('div'); octRow.className = 'zk-oct';
+  var octLabel = document.createElement('span'); octLabel.textContent = '八度：';
+  octRow.appendChild(octLabel);
+  var octBtns = [-1, 0, 1].map(function (o) {
+    var b = document.createElement('div'); b.className = 'zen-key';
+    b.textContent = o < 0 ? '低' : o > 0 ? '高' : '中';
+    b.title = (o < 0 ? '低八度' : o > 0 ? '高八度' : '中音区');
+    b.addEventListener('click', function () { currentOct = o; paint(); Zen.note(60 + o * 12); UI.noteDone(60 + o * 12); });
+    octRow.appendChild(b); return b;
+  });
+  UI.dom.stage.appendChild(grid); UI.dom.stage.appendChild(octRow);
+
+  var currentOct = 0;
+  var cells = [];
+  // 12 行 × 3 列 → 行决定音级，列决定八度；音级映射到五声音阶的 5 个音（循环）
+  for (var r = 0; r < 12; r++) {
+    for (var c = 0; c < 3; c++) {
+      var d = document.createElement('div'); d.className = 'zen-key zk-cell';
+      var midi = 48 + r + (c - 1) * 12;
+      var name = Zen.midiName(Zen.snap(midi));
+      var nm = document.createElement('span'); nm.textContent = name;
+      d.appendChild(document.createTextNode((r + 1) + '-' + (c + 1)));
+      d.appendChild(nm);
+      grid.appendChild(d);
+      cells.push({ el: d, row: r, col: c, midi: midi, litUntil: 0 });
+    }
+  }
+  function paint() {
+    cells.forEach(function (x) {
+      x.el.classList.toggle('lit', Date.now() < x.litUntil);
+      x.el.style.opacity = (x.col - 1 === currentOct) ? '1' : '0.62';
+    });
+    octBtns.forEach(function (b, i) { b.classList.toggle('lit', i - 1 === currentOct); });
+  }
+  setInterval(paint, 120); paint();
+  function hit(row, col, source) {
+    var idx = row * 3 + col;
+    if (idx < 0 || idx >= cells.length) return;
+    var x = cells[idx];
+    currentOct = col - 1;
+    x.litUntil = Date.now() + 180;
+    var m = Zen.note(x.midi, { source: source });
+    if (m != null) UI.noteDone(m);
+    document.getElementById('notes').textContent = UI.stats().notes;
+  }
+  // BLE 指板：直接订阅 ble-fret，用 row/col 定位；不依赖按键预设（改键不影响音乐）
+  window.addEventListener('ble-fret', function (e) {
+    var d = e.detail || {};
+    hit((d.row || 1) - 1, (d.col || 1) - 1, 'fret');
+  });
+  // 键盘兜底：D/F/J/K → 四个连续音级（中音区）
+  var KEYMAP = { d: 0, f: 1, j: 2, k: 3 };
+  document.addEventListener('keydown', function (e) {
+    var k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    if (k in KEYMAP) {
+      e.preventDefault();
+      var idx = KEYMAP[k] * 2 + 12 + currentOct * 3;
+      hit(Math.floor(idx / 3), idx % 3, 'key');
+    }
+  });
+  // 引导模式：只建议，不判错
+  var guide = 0; // 0 自由 / 1 每4拍 / 2 每2拍
+  var bpm = 60, beat = 60000 / bpm;
+  var guideTimer = setInterval(function () {
+    if (!guide) return;
+    var cell = cells[Math.floor(Math.random() * cells.length)];
+    cell.el.classList.add('lit');
+    setTimeout(function () { cell.el.classList.remove('lit'); }, 220);
+  }, beat * (guide === 1 ? 4 : 2));
+  document.getElementById('mode').addEventListener('click', function () { });
+  // 用 hud 的建议音格子切换引导强度
+  var gEl = document.getElementById('guideOn');
+  gEl.style.cursor = 'pointer';
+  gEl.addEventListener('click', function () {
+    guide = (guide + 1) % 3;
+    gEl.textContent = guide === 0 ? '关' : guide === 1 ? '每4拍' : '每2拍';
+    UI.setHint(guide === 0 ? '自由弹奏' : '已开启建议音：跟着高亮弹，弹别的也响');
+  });
+  UI.setHint('点任意格子或按 D F J K 发声；左侧连接指弹板后，36 键全部可用', 4000);
+  // 首次手势解锁音频（点击任意处）
+  function unlock() { Zen.unlock(); }
+  document.addEventListener('pointerdown', unlock, { once: true });
+  document.addEventListener('keydown', unlock, { once: true });
+  setInterval(function () { Zen.tick(); }, 250);
+})();
+</script>
+<script src="../../assets/ble.js"></script>
+</body>
+</html>
