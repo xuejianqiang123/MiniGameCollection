@@ -30,12 +30,19 @@
   </div>
   <p class="hint">电脑可用 D F J K 四个键对应四列 · 速度会越来越快</p>
 </div>
+<script src="../../assets/difficulty.js"></script>
 <script>
 (() => {
   const W = 400, H = 640, COLS = 4, CW = W / COLS, TH = 160;
   const $ = id => document.getElementById(id);
   const cv = $('board'), ctx = cv.getContext('2d');
   const BEST_KEY = 'pianotiles_best';
+  // 难度=初速/加速度/速度上限(封顶,杜绝无限加速)
+  const Diff = MiniGameDiff.create('pianotiles', {
+    easy:   {name: '轻松', start: 1.5, accel: 0.0004, max: 4},
+    normal: {name: '标准', start: 2.2, accel: 0.0008, max: 6},
+    hard:   {name: '极限', start: 3.6, accel: 0.0022, max: 10},
+  });
   let rows, offset, speed, score, playing = false, raf, flashCol = null, flashTimer = 0, failTile = null;
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
 
@@ -47,7 +54,7 @@
   function reset() {
     rows = Array.from({length: Math.ceil(H / TH) + 2}, newRow);
     offset = 0;
-    speed = 3.6;
+    speed = Diff.cfg().start;
     score = 0;
     failTile = null;
     $('score').textContent = 0;
@@ -55,12 +62,14 @@
 
   function step() {
     offset += speed;
-    speed += 0.0022;
+    const c = Diff.cfg();
+    speed = Math.min(c.max, speed + c.accel);
     if (offset >= TH) {
       offset -= TH;
       const bottom = rows.shift();
       rows.push(newRow());
-      if (!bottom.hit) return fail(bottom.black, rows.length - 1, true); // 黑块漏点
+      // 漏点的行已 shift 出数组，标红最底行(rows[0])才是玩家漏掉的位置，而非刚推入的顶部新行
+      if (!bottom.hit) return fail(bottom.black, 0, true); // 黑块漏点
     }
     draw();
     if (playing) raf = requestAnimationFrame(step);
@@ -164,5 +173,6 @@
   draw();
 })();
 </script>
+<script src="../../assets/ble.js"></script>
 </body>
 </html>

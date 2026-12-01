@@ -31,6 +31,7 @@
   </div>
   <p class="hint">电脑：← → 方向键变道 · 手机：点按屏幕左 / 右半边</p>
 </div>
+<script src="../../assets/difficulty.js"></script>
 <script>
 (() => {
   const W = 390, H = 640, LANES = 3, LANE_W = 110, ROAD_X = (W - LANES * LANE_W) / 2;
@@ -38,8 +39,14 @@
   const $ = id => document.getElementById(id);
   const cv = $('board'), ctx = cv.getContext('2d');
   const BEST_KEY = 'racing_best';
+  // 难度=初速/加速度/速度上限/每波占道上限/变道反应窗口(帧)
+  const Diff = MiniGameDiff.create('racing', {
+    easy:   {name: '轻松', start: 3.2, accel: 0.0008, max: 6,  maxCars: 1, window: 30},
+    normal: {name: '标准', start: 4.5, accel: 0.0015, max: 9,  maxCars: 1, window: 20},
+    hard:   {name: '极限', start: 6,   accel: 0.0035, max: 14, maxCars: 2, window: 12},
+  });
   const laneX = i => ROAD_X + i * LANE_W + LANE_W / 2;
-  let lane, carX, cars, dashes, speed, dist, playing = false, raf, spawnGap;
+  let lane, carX, cars, dashes, speed, dist, playing = false, raf, spawnGap, lastOpen;
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
 
   const COLORS = ['#ef4444', '#f59e0b', '#22c55e', '#8b5cf6', '#ec4899', '#14b8a6'];
@@ -49,27 +56,42 @@
     carX = laneX(1);
     cars = [];
     dashes = Array.from({length: 8}, (_, i) => i * 90);
-    speed = 6;
+    speed = Diff.cfg().start;
     dist = 0;
     spawnGap = 0;
+    lastOpen = 1; // 上一波留出的空道，保证跨波连通
   }
 
+  // 生成一波来车：三条修复——① 整波共用起始 y 与速度（波次齐整）② 空道只与上一波相同或相邻（跨波连通）③ 生成前确认空道纵向窗口无残留车（防卡死）
   function spawn() {
-    // 保证任何时刻同一波至少留一条空道
-    const open = Math.floor(Math.random() * LANES);
-    const count = 1 + (Math.random() < 0.55 ? 1 : 0);
-    const picks = [];
-    while (picks.length < count) {
-      const l = Math.floor(Math.random() * LANES);
-      if (l !== open && !picks.includes(l)) picks.push(l);
+    const waveY = -CAR_H - Math.random() * 40;
+    const waveVy = speed * (0.46 + Math.random() * 0.04); // 整波统一速度，避免同波车前后散开
+    // 候选空道：与上一波相同 / 相邻，绝不跨 2 道
+    const cand = [];
+    for (let d = -1; d <= 1; d++) {
+      const l = lastOpen + d;
+      if (l >= 0 && l < LANES) cand.push(l);
     }
-    for (const l of picks) {
-      cars.push({lane: l, y: -CAR_H - Math.random() * 60, color: COLORS[Math.floor(Math.random() * COLORS.length)], vy: speed * (0.42 + Math.random() * 0.1)});
+    // 兜底：候选空道里挑「纵向窗口确实没车」的，全被占则本波只占 1 道
+    const windowTop = waveY - CAR_H * 0.5, windowBot = waveY + CAR_H * 1.5;
+    const free = cand.filter(l => !cars.some(c => c.lane === l && c.y > windowTop && c.y < windowBot));
+    const pool = free.length ? free : cand;
+    const open = pool[Math.floor(Math.random() * pool.length)];
+    lastOpen = open;
+    // 从其余车道里取车（不超过难度设定的上限，也不超过 LANES-1）
+    const others = [0, 1, 2].filter(l => l !== open);
+    const cap = Diff.cfg().maxCars;
+    const count = Math.min(others.length, cap, 1 + (Math.random() < 0.55 ? 1 : 0));
+    for (let i = 0; i < count; i++) {
+      const l = others[Math.floor(Math.random() * others.length)];
+      others.splice(others.indexOf(l), 1);
+      cars.push({lane: l, y: waveY, color: COLORS[Math.floor(Math.random() * COLORS.length)], vy: waveVy});
     }
   }
 
   function step() {
-    speed += 0.0035;
+    const c = Diff.cfg();
+    speed = Math.min(c.max, speed + c.accel);
     dist += speed / 60;
     $('score').textContent = Math.floor(dist);
     $('speed').textContent = Math.floor(speed * 18);
@@ -79,22 +101,30 @@
       dashes[i] += speed;
       if (dashes[i] > H) dashes[i] -= H + 90;
     }
-    // 平滑变道
-    carX += (laneX(lane) - carX) * 0.25;
+    // 平滑变道（插值调快，减少车身滞留在两道交界处的碰撞窗口）
+    carX += (laneX(lane) - carX) * 0.4;
 
-    spawnGap -= speed;
+    // 按帧计时调度波次：间隔 = 车长通过时间 + 12~22 帧变道窗口，确保两波之间留足反应时间
+    // （原先按 speed 扣减，而来车净速度只有 speed×0.52，波间距被腰斩，才是真正的死局元凶）
+    spawnGap -= 1;
     if (spawnGap <= 0) {
       spawn();
-      spawnGap = 260 + Math.random() * 160;
+      spawnGap = Math.round(CAR_H / (speed * 0.52)) + c.window + Math.random() * 10;
     }
     for (const c of cars) c.y += speed - c.vy;
     cars = cars.filter(c => c.y < H + CAR_H);
 
-    // 碰撞
-    const px = carX - CAR_W / 2, py = H - 150;
+    // 碰撞：玩家整车 vs 来车整车的标准 AABB。
+    // 横向余量取 22，使判定窗口(约36px)与原中心点判定(约34px)相当——保持宽容手感不变，仅修正判定方式。
+    const py = H - 150;
+    const padX = 22, padY = 12;
+    const pl = carX - CAR_W / 2 + padX, pr = carX + CAR_W / 2 - padX;
     for (const c of cars) {
       const cx = laneX(c.lane) - CAR_W / 2;
-      if (px < cx + CAR_W - 8 && px + CAR_W - 8 > cx && py < c.y + CAR_H - 8 && py + CAR_H - 8 > c.y) return crash();
+      const rl = cx + padX, rr = cx + CAR_W - padX;
+      const pt = py + padY, pb = py + CAR_H - padY;
+      const ct = c.y + padY, cb = c.y + CAR_H - padY;
+      if (pl < rr && pr > rl && pt < cb && pb > ct) return crash();
     }
     draw();
     raf = requestAnimationFrame(step);
@@ -189,5 +219,6 @@
   draw();
 })();
 </script>
+<script src="../../assets/ble.js"></script>
 </body>
 </html>

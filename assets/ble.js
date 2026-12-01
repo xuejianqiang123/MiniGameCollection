@@ -1,0 +1,1448 @@
+/* =====================================================================
+ * MiniGameCollection · BLE 共享模块（左侧常驻菜单栏）
+ * 引入方式：<script src=".../assets/ble.js"></script>（放 </body> 前）
+ * 所有页面（游戏大厅 + 各小游戏）自动注入左侧 BLE 工具栏：
+ *   ① BLE 连接（扫描/连接/断开，仅订阅 0xA101 通知，绝不向设备写命令）
+ *   ② 拨片直连 + 按键映射（A/B×上下→↑↓←→；另可自定义字节条件→按键，规则存 localStorage）
+ *   ③ 解析结果（noti_* 通知，分类固定槽位覆盖刷新）
+ *
+ * 拨片判据（对齐 C2/Neo 固件 pick_check.c，阈值见 mod_config.h）：
+ *   noti_picks = [state,angle0(A,f32 LE),angle1(B,f32 LE)]；state 恒 0（bg_mirror_picks memset 后未赋值）。
+ *   固件内部用校准+滤波后的 pos/vel/acc 判向：下拨 pos>8° && vel>50°/s && acc<0，
+ *   上拨 pos<-8° && vel<-50° && acc>0，|pos|<8° 回零后才允许再次触发。
+ *   BLE 不推送判定好的事件，故 Web 端用动态基线 + 滑动窗口速度复刻，阈值可调。
+ *
+ * 被动接收原理：连接后仅调用 0xA101.startNotifications()；固件主动高频推送
+ *   noti_picks / noti_basic / noti_frets / noti_chord。不经 0xA103 写、不读 0xA102，
+ *   无需 set_notify_param（参考 debug_tools 连接流程即只订阅通知）。
+ *
+ * 帧格式 TLVC：头 '$'(0x24) + 'A'(0x41 设备→APP)，
+ * len_l/len_h（len_h 高 4 位 = iv 长度），IV 12B，IV 后 crc8；
+ * 加密区 [taglen][tag][value] 用 key[i%k] ^ iv[i%iv] 循环 XOR；
+ * 帧尾 crc16（小端，加密后计算）覆盖加密区。
+ *
+ * 密钥：源码不硬编码。侧栏输入 MGK1. 密文 + 口令（WebCrypto PBKDF2 + AES-GCM 解密），
+ *   可选「记住此设备」存 localStorage 避免每次输入；密文可用侧栏自带工具由明文 key 本机生成。
+ *   会话授权 72 小时到期：到期清空内存中的 bleKey，需重新点「解锁」才继续解密；
+ *   密文与口令只存本机 localStorage，脚本无任何网络上传。
+ *
+ * 对外 API：
+ *   window.MiniGameBLE.connected / .deviceName / .toggle()
+ *   window 事件：'ble-connection-state' {connected,name}｜'ble-notice' {tag,text,bytes}（含映射命中信息）
+ *   'ble-pick' {channel:'A'|'B', dir:'up'|'down', key, label}（拨片直连命中，游戏可直接订阅）
+ * ===================================================================== */
+'use strict';
+
+/* ---------- 密钥（运行时注入）与常量 ---------- */
+const KEY_STORE = 'mgble.secret.v1';
+const KEY_PREFIX = 'MGK1.';
+const AUTH_TTL_MS = 72 * 60 * 60 * 1000;  // 会话授权有效期 72 小时
+let bleKey = null;        // 运行时解密出的 12 字节 key；未解锁/已过期时为 null
+let keyUnlockedAt = 0;    // 本次解锁时间戳，用于 72h 到期检查
+const BLE_SERVICE_UUID = 0x00FF;
+const BLE_NOTIFY_UUID = 0xA101;  // 设备→主机 通知（notify-only，唯一订阅对象）
+const BLE_NAME_PREFIX = 'LiberLive';
+const TLVC_HEAD0 = 0x24;
+const TLVC_HEAD1 = 0x4D;         // 'M' APP→设备
+const TLVC_HEAD1_REPLY = 0x41;   // 'A' 设备→APP
+
+/* ---------- 密钥：密文输入 / 派生 / 记忆 ---------- */
+function b64uEncode(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function b64uDecode(s) {
+  let t = String(s).replace(/-/g, '+').replace(/_/g, '/');
+  while (t.length % 4) t += '=';
+  const bin = atob(t);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function hexToKey(hex) {
+  const s = String(hex).replace(/[^0-9a-fA-F]/g, '');
+  if (s.length !== 24) throw new Error('明文 key 需为 24 位 hex（12 字节）');
+  const out = new Uint8Array(12);
+  for (let i = 0; i < 12; i++) out[i] = parseInt(s.substr(i * 2, 2), 16);
+  return out;
+}
+async function deriveAesKey(pwd, salt) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pwd), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' },
+    base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
+  );
+}
+async function encryptKey(plainKey, pwd) {
+  if (!pwd) throw new Error('口令不能为空');
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aes = await deriveAesKey(pwd, salt);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aes, plainKey));
+  const blob = new Uint8Array(16 + 12 + ct.length);
+  blob.set(salt, 0); blob.set(iv, 16); blob.set(ct, 28);
+  return KEY_PREFIX + b64uEncode(blob);
+}
+async function decryptKey(enc, pwd) {
+  if (!enc || enc.indexOf(KEY_PREFIX) !== 0) throw new Error('密文需以 MGK1. 开头');
+  if (!pwd) throw new Error('请输入解密口令');
+  const blob = b64uDecode(enc.slice(KEY_PREFIX.length));
+  if (blob.length < 40) throw new Error('密文长度不足');
+  const salt = blob.slice(0, 16);
+  const iv = blob.slice(16, 28);
+  const ct = blob.slice(28);
+  const aes = await deriveAesKey(pwd, salt);
+  const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, aes, ct));
+  if (plain.length !== 12) throw new Error('解密结果不是 12 字节 key');
+  return plain;
+}
+
+/* ---------- CRC（与 firmware 一致） ---------- */
+const CRC16_TAB = [
+  0x0000,0x1021,0x2042,0x3063,0x4084,0x50a5,0x60c6,0x70e7,0x8108,0x9129,0xa14a,0xb16b,0xc18c,0xd1ad,0xe1ce,0xf1ef,
+  0x1231,0x0210,0x3273,0x2252,0x52b5,0x4294,0x72f7,0x62d6,0x9339,0x8318,0xb37b,0xa35a,0xd3bd,0xc39c,0xf3ff,0xe3de,
+  0x2462,0x3443,0x0420,0x1401,0x64e6,0x74c7,0x44a4,0x5485,0xa56a,0xb54b,0x8528,0x9509,0xe5ee,0xf5cf,0xc5ac,0xd58d,
+  0x3653,0x2672,0x1611,0x0630,0x76d7,0x66f6,0x5695,0x46b4,0xb75b,0xa77a,0x9719,0x8738,0xf7df,0xe7fe,0xd79d,0xc7bc,
+  0x48c4,0x58e5,0x6886,0x78a7,0x0840,0x1861,0x2802,0x3823,0xc9cc,0xd9ed,0xe98e,0xf9af,0x8948,0x9969,0xa90a,0xb92b,
+  0x5af5,0x4ad4,0x7ab7,0x6a96,0x1a71,0x0a50,0x3a33,0x2a12,0xdbfd,0xcbdc,0xfbbf,0xeb9e,0x9b79,0x8b58,0xbb3b,0xab1a,
+  0x6ca6,0x7c87,0x4ce4,0x5cc5,0x2c22,0x3c03,0x0c60,0x1c41,0xedae,0xfd8f,0xcdec,0xddcd,0xad2a,0xbd0b,0x8d68,0x9d49,
+  0x7e97,0x6eb6,0x5ed5,0x4ef4,0x3e13,0x2e32,0x1e51,0x0e70,0xff9f,0xefbe,0xdfdd,0xcffc,0xbf1b,0xaf3a,0x9f59,0x8f78,
+  0x9188,0x81a9,0xb1ca,0xa1eb,0xd10c,0xc12d,0xf14e,0xe16f,0x1080,0x00a1,0x30c2,0x20e3,0x5004,0x4025,0x7046,0x6067,
+  0x83b9,0x9398,0xa3fb,0xb3da,0xc33d,0xd31c,0xe37f,0xf35e,0x02b1,0x1290,0x22f3,0x32d2,0x4235,0x5214,0x6277,0x7256,
+  0xb5ea,0xa5cb,0x95a8,0x8589,0xf56e,0xe54f,0xd52c,0xc50d,0x34e2,0x24c3,0x14a0,0x0481,0x7466,0x6447,0x5424,0x4405,
+  0xa7db,0xb7fa,0x8799,0x97b8,0xe75f,0xf77e,0xc71d,0xd73c,0x26d3,0x36f2,0x0691,0x16b0,0x6657,0x7676,0x4615,0x5634,
+  0xd94c,0xc96d,0xf90e,0xe92f,0x99c8,0x89e9,0xb98a,0xa9ab,0x5844,0x4865,0x7806,0x6827,0x18c0,0x08e1,0x3882,0x28a3,
+  0xcb7d,0xdb5c,0xeb3f,0xfb1e,0x8bf9,0x9bd8,0xabbb,0xbb9a,0x4a75,0x5a54,0x6a37,0x7a16,0x0af1,0x1ad0,0x2ab3,0x3a92,
+  0xfd2e,0xed0f,0xdd6c,0xcd4d,0xbdaa,0xad8b,0x9de8,0x8dc9,0x7c26,0x6c07,0x5c64,0x4c45,0x3ca2,0x2c83,0x1ce0,0x0cc1,
+  0xef1f,0xff3e,0xcf5d,0xdf7c,0xaf9b,0xbfba,0x8fd9,0x9ff8,0x6e17,0x7e36,0x4e55,0x5e74,0x2e93,0x3eb2,0x0ed1,0x1ef0
+];
+
+function crc16(buf, off, len) {
+  let crc = 0;
+  for (let i = 0; i < len; i++) {
+    crc = (crc << 8) ^ CRC16_TAB[((crc >> 8) ^ buf[off + i]) & 0x00FF];
+  }
+  return crc & 0xFFFF;
+}
+
+// CRC8 poly 0x31, MSB-first, init 0（与 firmware crc8tab_msb 等价）
+function crc8(buf, off, len) {
+  let crc = 0;
+  for (let i = 0; i < len; i++) {
+    crc ^= buf[off + i];
+    for (let b = 0; b < 8; b++) {
+      if (crc & 0x80) crc = ((crc << 1) ^ 0x31) & 0xFF;
+      else crc = (crc << 1) & 0xFF;
+    }
+  }
+  return crc & 0xFF;
+}
+
+/* ---------- TLVC 编解码 ---------- */
+// 12 字节 IV：8 随机 + 4 时间戳（与 firmware encrypt_generate_iv 一致）
+function generateIv() {
+  const iv = new Uint8Array(12);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(iv.subarray(0, 8));
+  } else {
+    for (let i = 0; i < 8; i++) iv[i] = (Math.random() * 256) | 0;
+  }
+  const t = (Date.now() & 0xFFFFFFFF) >>> 0;
+  iv[8] = t & 0xFF; iv[9] = (t >>> 8) & 0xFF; iv[10] = (t >>> 16) & 0xFF; iv[11] = (t >>> 24) & 0xFF;
+  return iv;
+}
+
+function utf8(str) {
+  const out = [];
+  for (let i = 0; i < str.length; i++) {
+    let c = str.charCodeAt(i);
+    if (c < 0x80) out.push(c);
+    else if (c < 0x800) { out.push(0xC0 | (c >> 6), 0x80 | (c & 0x3F)); }
+    else { out.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 0x3F), 0x80 | (c & 0x3F)); }
+  }
+  return out;
+}
+
+// 组一帧 TLVC（tag 字符串/字节 + value 字节）。head1 默认 'M'（发送）；'A' 仅用于测试构造回包帧。
+function tlvcPack(tag, valueBytes, key, head1) {
+  if (head1 === undefined) head1 = TLVC_HEAD1;
+  const iv = generateIv();
+  const ivLen = iv.length;
+  const tagB = (typeof tag === 'string') ? utf8(tag) : Array.from(tag);
+  const tagLen = tagB.length;
+  const valLen = valueBytes.length;
+  const packLen = 5 + ivLen + 1 + tagLen + valLen + 2;
+  const packLenField = packLen | (ivLen << 12);
+
+  const buf = [];
+  buf.push(TLVC_HEAD0, head1);
+  buf.push(packLenField & 0xFF, (packLenField >> 8) & 0xFF);
+  for (let i = 0; i < ivLen; i++) buf.push(iv[i]);
+
+  const crc8Len = 4 + ivLen;
+  buf.push(crc8(buf, 0, crc8Len));
+
+  const encStart = crc8Len + 1;
+  buf.push(tagLen);
+  for (let i = 0; i < tagLen; i++) buf.push(tagB[i]);
+  for (let i = 0; i < valLen; i++) buf.push(valueBytes[i]);
+
+  for (let i = 0; i < buf.length - encStart; i++) {
+    const idx = encStart + i;
+    buf[idx] ^= key[i % key.length];
+    buf[idx] ^= iv[i % ivLen];
+  }
+  const crc = crc16(buf, encStart, buf.length - encStart);
+  buf.push(crc & 0xFF, (crc >> 8) & 0xFF);
+  return new Uint8Array(buf);
+}
+
+// 解析累积缓冲区中的完整帧：返回 { frames:[{tag,tagBytes,text}], rest }（rest 为未收全的字节）
+function tlvcParse(buffer, key) {
+  const frames = [];
+  let i = 0;
+  const n = buffer.length;
+  while (i + 4 <= n) {
+    if (buffer[i] !== TLVC_HEAD0 ||
+      (buffer[i + 1] !== TLVC_HEAD1 && buffer[i + 1] !== TLVC_HEAD1_REPLY)) { i++; continue; }
+    const lenL = buffer[i + 2];
+    const lenH = buffer[i + 3];
+    const ivLen = (lenH >> 4) & 0x0F;
+    const totalLen = ((lenH & 0x0F) << 8) | lenL;
+    if (i + totalLen > n) break; // 帧未收全
+    const crc8Len = 4 + ivLen;
+    const crc8Calc = crc8(buffer, i, crc8Len);
+    if (crc8Calc !== buffer[i + crc8Len]) { i++; continue; }
+    const encStart = i + 5 + ivLen;
+    const encEnd = i + totalLen - 2;
+    const crcCalc = crc16(buffer, encStart, encEnd - encStart);
+    const crcRecv = buffer[i + totalLen - 2] | (buffer[i + totalLen - 1] << 8);
+    if (crcCalc !== crcRecv) { i++; continue; }
+    const iv = buffer.slice(i + 4, i + 4 + ivLen);
+    for (let j = 0; j < encEnd - encStart; j++) {
+      const idx = encStart + j;
+      buffer[idx] ^= key[j % key.length];
+      buffer[idx] ^= iv[j % ivLen];
+    }
+    let p = encStart;
+    const tagLen = buffer[p++];
+    const tagBytes = [];
+    for (let k = 0; k < tagLen; k++) tagBytes.push(buffer[p++]);
+    let tag = '';
+    for (let k = 0; k < tagBytes.length; k++) tag += String.fromCharCode(tagBytes[k]);
+    let text = '';
+    for (let k = p; k < encEnd; k++) text += String.fromCharCode(buffer[k]);
+    frames.push({ tag, tagBytes: new Uint8Array(tagBytes), text });
+    i += totalLen;
+  }
+  return { frames, rest: buffer.slice(i) };
+}
+
+/* ---------- 回包 value 结构化解析（firmware callback_* 字段映射） ---------- */
+const SYS_NAME_MAP = { 0: 'NONE', 1: 'MAIN', 2: 'FRET', 3: 'DSP', 4: 'SCARDINT', 5: 'SCARDEXT', 6: 'SLAVE' };
+const VER_NAME_MAP = {
+  0: 'NONE', 1: 'MAIN', 2: 'FRET', 3: 'DSP', 4: 'SCARDINT', 5: 'SCARDEXT', 6: 'PA',
+  7: 'TABS_MAIN', 8: 'TABS_INT', 9: 'TABS_EXT', 10: 'TABS_UKULELE', 11: 'TABS_SOUNDEFF', 12: 'SLAVE'
+};
+const VOLUME_TYPE_MAP = {
+  0: 'NONE', 1: 'MASTER', 2: 'CHORD', 3: 'DRUM', 4: 'BASS', 5: 'LEAD', 6: 'EFFECT',
+  7: 'MIC_3P5MM', 8: 'MIC_UFH', 9: 'P_CHORDA', 10: 'P_CHORDB', 11: 'P_DRUMA', 12: 'P_DRUMB', 13: 'ARPEGGIO'
+};
+const SWITCH_TYPE_MAP = { 0: 'NONE', 1: 'RESV', 2: 'BT', 3: 'WIFI', 4: 'USE_3P5MIC', 5: 'REC_DIFFERENT' };
+
+function textToBytes(text) {
+  const b = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) b[i] = text.charCodeAt(i) & 0xFF;
+  return b;
+}
+function readString(b, off, len) {
+  let s = '';
+  for (let i = 0; i < len; i++) {
+    const c = b[off + i];
+    s += (c >= 0x20 && c < 0x7F) ? String.fromCharCode(c) : '.';
+  }
+  return s;
+}
+// packed_str_elem_t 列表：首字节 number，随后 [type][lens][str...]
+function parseStrElemList(b) {
+  const n = b.length;
+  if (n === 0) return [];
+  const count = b[0];
+  const out = [];
+  let off = 1;
+  for (let i = 0; i < count && off + 2 <= n; i++) {
+    const type = b[off++];
+    const lens = b[off++];
+    if (off + lens > n) break;
+    out.push({ type, str: readString(b, off, lens).trim() });
+    off += lens;
+  }
+  return out;
+}
+
+/* ---------- 通知字节语义 ----------
+ * 依据固件 v0.2/c2_guitar/components/bll_guitar/play/guitar_proto/include/ble_protocol.h：
+ *   packed_notify_pick_t     9B  = state:i8 + angle0:f32(LE) + angle1:f32(LE)
+ *   packed_notify_keyboard_t 44B = knob + keyboard[12][3] + bpm + string[6]
+ *   packed_notify_basic_t   14B  = key,bpm,vol,bat,mode,keys[6] + state_keys,state_slot,state_usb
+ * 重要：固件 bg_mirror_picks() 只写 angle0/angle1，state 经 memset 后**恒为 0**——
+ *   noti_picks 是拨片角度采样，不是拨弦事件；拨弦事件由 noti_chord(pickid) 与
+ *   noti_event(type=4 双拨) 承载。故「拨片 A/B 上下拨」需按角度变化判断。
+ */
+const NOTI_KEY_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+
+function describeNotify(tag, bytes) {
+  if (!bytes || !bytes.length) return null;
+  let labels = null;
+  const rows = [];
+
+  if (tag === 'noti_picks') {
+    labels = ['状态(恒0)'];
+    for (let g = 0; g < 2; g++) {
+      for (let k = 0; k < 4; k++) labels.push((g ? 'B' : 'A') + '角b' + k);
+    }
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const a0 = bytes.length >= 5 ? dv.getFloat32(1, true) : null;
+    const a1 = bytes.length >= 9 ? dv.getFloat32(5, true) : null;
+    rows.push(['拨片A角', a0 === null ? '—' : a0.toFixed(1) + '°']);
+    rows.push(['拨片B角', a1 === null ? '—' : a1.toFixed(1) + '°']);
+    rows.push(['说明', '角度采样·非拨弦事件；拨弦看 noti_chord / noti_event']);
+  } else if (tag === 'noti_frets') {
+    labels = ['旋钮'];
+    for (let r = 0; r < 12; r++) for (let c = 0; c < 3; c++) labels.push('键' + (r + 1) + '-' + (c + 1));
+    labels.push('BPM');
+    for (let s = 0; s < 6; s++) labels.push('弦' + (s + 1));
+    const keys = [];
+    for (let r = 0; r < 12; r++) for (let c = 0; c < 3; c++) {
+      const v = bytes[1 + r * 3 + c];
+      if (v !== undefined && v !== 0xff && v !== 0) keys.push((r + 1) + '-' + (c + 1) + ':' + v.toString(16).padStart(2, '0'));
+    }
+    const strs = [];
+    for (let s = 0; s < 6; s++) {
+      const v = bytes[38 + s];
+      if (v !== undefined && v !== 0xff && v !== 0) strs.push((s + 1) + ':' + v.toString(16).padStart(2, '0'));
+    }
+    rows.push(['旋钮/BPM', String(bytes[0]) + ' / ' + String(bytes[37])]);
+    rows.push(['按键(FF=未按)', keys.length ? keys.slice(0, 4).join(' ') : '全未按']);
+    rows.push(['琴弦(FF=未按)', strs.length ? strs.join(' ') : '全未按']);
+  } else if (tag === 'noti_basic') {
+    labels = ['调性', 'BPM', '音量', '电量', '模式'];
+    for (let k = 0; k < 6; k++) labels.push('保留');
+    labels.push('端口位', '槽位', 'USB');
+    const key = bytes[0];
+    const portBits = [];
+    if (bytes[11] & 1) portBits.push('电源键');
+    if (bytes[11] & 2) portBits.push('3.5mm');
+    if (bytes[11] & 4) portBits.push('6.35mm');
+    const keyName = (key !== undefined && key < 12) ? NOTI_KEY_NAMES[key] : String(key);
+    rows.push(['调性/BPM', keyName + ' / ' + String(bytes[1])]);
+    rows.push(['音量/电量/模式', String(bytes[2]) + ' / ' + String(bytes[3]) + ' / ' + String(bytes[4])]);
+    rows.push(['端口', portBits.length ? portBits.join('+') : '无']);
+  } else {
+    return null;
+  }
+
+  const cells = Array.from(bytes.slice(0, 64), (v, i) => [
+    i + ':' + v.toString(16).padStart(2, '0'),
+    labels[i] || '',
+  ]);
+  return { cells, rows, ellipsis: bytes.length > 64 };
+}
+
+function parseBleReplyValue(tag, text) {
+  const b = textToBytes(text);
+  if (b.length === 0) return null;
+  try {
+    switch (tag) {
+      case 'get_func_support': {
+        if (b.length < 1) return null;
+        return `is_support=${b[0]}`;
+      }
+      case 'get_uids_all': {
+        const elems = parseStrElemList(b);
+        if (elems.length === 0) return null;
+        return elems.map(e => `${SYS_NAME_MAP[e.type] || e.type}=${e.str}`).join(', ');
+      }
+      case 'get_vers_all': {
+        const elems = parseStrElemList(b);
+        if (elems.length === 0) return null;
+        return elems.map(e => `${VER_NAME_MAP[e.type] || e.type}=${e.str}`).join(', ');
+      }
+      case 'get_volume': {
+        if (b.length < 1) return null;
+        const count = b[0];
+        const parts = [];
+        for (let i = 0; i < count && 1 + i * 2 + 2 <= b.length; i++) {
+          const type = b[1 + i * 2];
+          const vol = b[1 + i * 2 + 1];
+          parts.push(`${VOLUME_TYPE_MAP[type] || type}=${vol}`);
+        }
+        return parts.join(', ');
+      }
+      case 'get_sys_onoff': {
+        if (b.length < 2) return null;
+        return `type=${SWITCH_TYPE_MAP[b[0]] || b[0]}, value=${b[1]}`;
+      }
+      case 'get_sys_encrypted': {
+        if (b.length < 1) return null;
+        const count = b[0];
+        const parts = [];
+        for (let i = 0; i < count && 1 + i * 2 + 2 <= b.length; i++) {
+          const type = b[1 + i * 2];
+          const val = b[1 + i * 2 + 1];
+          parts.push(`${SYS_NAME_MAP[type] || type}=${val}`);
+        }
+        return parts.join(', ');
+      }
+      case 'get_mic_info': {
+        if (b.length < 2) return null;
+        const battery = b[0], verlen = b[1];
+        if (2 + verlen > b.length) return null;
+        return `battery=${battery}%, version=${readString(b, 2, verlen)}`;
+      }
+      case 'get_mic_reverb': {
+        if (b.length < 2) return null;
+        return `enable=${b[0]}, perc=${b[1]}%`;
+      }
+      case 'noti_chord': {
+        // 和弦拨弦通知：value = [row, ?, root, ...]（与 SheetTool device-link 同构）
+        if (b.length < 3) return null;
+        return `row=${b[0]}, root=${b[2]}`;
+      }
+      default:
+        return null;
+    }
+  } catch (e) {
+    return null;
+  }
+}
+
+// 顶层逗号拆字段（忽略方括号内的逗号）
+function splitTopLevelFields(s) {
+  const out = [];
+  let depth = 0, cur = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === '[') depth++;
+    else if (c === ']') depth = Math.max(0, depth - 1);
+    if (c === ',' && depth === 0) { out.push(cur.trim()); cur = ''; }
+    else cur += c;
+  }
+  out.push(cur.trim());
+  return out.filter(f => f.length > 0);
+}
+
+/* ---------- 通用小工具 ---------- */
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function isPrintableAscii(text) {
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c >= 0x20 && c < 0x7F) continue;
+    if (c === 0x09 || c === 0x0A || c === 0x0D) continue;
+    return false;
+  }
+  return true;
+}
+// Uint8Array / DataView → hex 字符串
+function bytesToHex(input, max) {
+  const b = (input instanceof Uint8Array) ? input : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  const n = (max === undefined) ? b.length : Math.min(b.length, max);
+  const arr = [];
+  for (let i = 0; i < n; i++) arr.push(b[i].toString(16).padStart(2, '0').toUpperCase());
+  let s = arr.join(' ');
+  if (b.length > n) s += ` … (${b.length}B)`;
+  return s;
+}
+function nowStr() {
+  return new Date().toLocaleTimeString('zh-CN', { hour12: false });
+}
+function dispatch(name, detail) {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(name, { detail }));
+  }
+}
+
+/* =====================================================================
+ * 左侧常驻菜单栏 UI（自动注入，所有页面生效）
+ * ===================================================================== */
+const MGBLE_CSS = `
+#mgble-bar{position:fixed;left:0;top:0;height:100vh;width:380px;z-index:200;display:flex;flex-direction:column;
+  background:#141f33;border-right:1px solid #334155;box-shadow:6px 0 24px rgba(2,6,23,.45);
+  transition:width .22s ease, transform .22s ease;font-family:inherit;font-size:16px;}
+#mgble-bar .mgble-head{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid #263449;flex:0 0 auto;}
+#mgble-bar .mgble-title{font-weight:800;font-size:1.15rem;color:#e2e8f0;white-space:nowrap;}
+#mgble-bar .mgble-title b{color:#38bdf8;}
+#mgble-dot{width:10px;height:10px;border-radius:50%;background:#64748b;margin-left:auto;flex:0 0 auto;}
+#mgble-dot.on{background:#34d399;box-shadow:0 0 8px rgba(52,211,153,.8);}
+#mgble-toggle{margin-left:0;background:#1e293b;color:#94a3b8;border:1px solid #334155;border-radius:8px;
+  width:28px;height:28px;cursor:pointer;font-size:.85rem;line-height:1;flex:0 0 auto;}
+#mgble-toggle:hover{color:#38bdf8;border-color:#38bdf8;}
+#mgble-bar .mgble-body{flex:1 1 auto;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:12px;}
+#mgble-bar.collapsed{width:52px;}
+#mgble-bar.collapsed .mgble-title,#mgble-bar.collapsed .mgble-body,#mgble-bar.collapsed #mgble-dot{display:none;}
+#mgble-bar.collapsed .mgble-head{flex-direction:column;padding:10px 6px;}
+.mgble-card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:12px;}
+.mgble-card-title{font-weight:700;font-size:1.02rem;color:#e2e8f0;margin-bottom:9px;display:flex;align-items:center;gap:6px;}
+.mgble-card-title .mgble-count{margin-left:auto;color:#94a3b8;font-size:.86rem;font-weight:400;}
+#mgble-bar .ble-status{padding:7px 11px;border-radius:8px;background:#0f172a;border:1px solid #334155;font-size:.9rem;margin-bottom:9px;color:#94a3b8;word-break:break-all;}
+#mgble-bar .ble-status.ok{color:#34d399;border-color:rgba(52,211,153,.4);}
+#mgble-bar .ble-status.err{color:#f87171;border-color:rgba(248,113,113,.4);}
+#mgble-bar .row-line{display:flex;align-items:center;gap:6px;margin-bottom:9px;font-size:.92rem;color:#94a3b8;}
+#mgble-bar .device-name{color:#38bdf8;font-weight:600;font-family:ui-monospace,Consolas,monospace;word-break:break-all;}
+#mgble-bar .btn-row{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;}
+.mgbtn{background:linear-gradient(135deg,#38bdf8,#0ea5e9);color:#04263a;border:none;border-radius:999px;
+  padding:7px 16px;font-size:.92rem;font-weight:700;cursor:pointer;font-family:inherit;}
+.mgbtn:hover{filter:brightness(1.08);}
+.mgbtn.ghost{background:#1e293b;color:#e2e8f0;border:1px solid #334155;}
+.mgbtn.danger{background:linear-gradient(135deg,#f87171,#ef4444);color:#fff;}
+.mgbtn.tiny{padding:4px 12px;font-size:.86rem;}
+.mgselect{background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:8px;padding:6px 10px;font-family:inherit;font-size:.92rem;}
+#mgble-bar .ble-hint{color:#94a3b8;font-size:.84rem;line-height:1.7;}
+#mgble-bar .ble-key-box{background:#0f172a;border:1px dashed #334155;border-radius:8px;padding:8px;margin-bottom:8px;}
+#mgble-bar .ble-key-title{font-size:.82rem;color:#94a3b8;margin-bottom:6px;}
+#mgble-bar .mginput-key{width:100%;box-sizing:border-box;background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:6px;padding:6px 8px;font-family:ui-monospace,Consolas,monospace;font-size:.78rem;margin-bottom:5px;}
+#mgble-bar .key-remember{display:flex;align-items:center;gap:3px;font-size:.8rem;color:#94a3b8;white-space:nowrap;}
+#mgble-bar .key-gen{margin-top:6px;}
+#mgble-bar .key-gen summary{cursor:pointer;color:#7dd3fc;font-size:.8rem;}
+#mgble-bar .key-out{font-family:ui-monospace,Consolas,monospace;font-size:.74rem;color:#34d399;word-break:break-all;margin-top:5px;}
+#mgble-bar .ble-hint.err{color:#f87171;}
+#mgble-bar code{color:#7dd3fc;font-size:.95em;}
+#mgble-bar .hidden{display:none !important;}
+#mgble-bar .parsed-body{display:flex;flex-direction:column;gap:8px;}
+#mgble-bar .parsed-empty{color:#94a3b8;font-size:.9rem;text-align:center;padding:18px 6px;line-height:1.8;}
+#mgble-bar .entry{background:#0f172a;border:1px solid #263449;border-radius:8px;padding:9px 11px;}
+#mgble-bar .entry-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:4px;}
+#mgble-bar .entry-tag{color:#38bdf8;font-weight:700;font-family:ui-monospace,Consolas,monospace;font-size:.9rem;word-break:break-all;}
+#mgble-bar .entry-tag.noti{color:#34d399;}
+#mgble-bar .entry-n{color:#64748b;font-weight:400;font-size:.82rem;margin-left:4px;}
+#mgble-bar .entry-ts{color:#64748b;font-size:.8rem;white-space:nowrap;}
+#mgble-bar .entry-hex{font-family:ui-monospace,Consolas,monospace;font-size:.82rem;color:#94a3b8;word-break:break-all;margin-bottom:4px;line-height:1.5;
+  max-height:2.9em;overflow:hidden;}
+#mgble-bar .entry-rows .erow{display:flex;justify-content:space-between;gap:8px;font-size:.88rem;padding:3px 0;border-top:1px dashed #263449;}
+#mgble-bar .entry-rows .k{color:#94a3b8;white-space:nowrap;}
+#mgble-bar .entry-rows .v{color:#e2e8f0;font-family:ui-monospace,Consolas,monospace;word-break:break-all;text-align:right;}
+#mgble-bar .byte-row{display:flex;flex-direction:column;gap:4px;padding:4px 0;border-top:1px dashed #263449;}
+#mgble-bar .byte-row .bcap{color:#94a3b8;font-size:.82rem;}
+#mgble-bar .byte-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px 8px;font-family:ui-monospace,Consolas,monospace;font-size:.84rem;}
+#mgble-bar .byte-grid .bcell{display:flex;flex-direction:column;line-height:1.3;color:#7dd3fc;white-space:nowrap;min-width:0;}
+#mgble-bar .byte-grid .bcell b{font-weight:600;}
+#mgble-bar .byte-grid .bcell i{color:#94a3b8;font-size:.72rem;font-style:normal;font-family:system-ui,-apple-system,sans-serif;overflow:hidden;text-overflow:ellipsis;}
+#mgble-bar .entry-more{color:#64748b;font-size:.78rem;margin-top:3px;}
+#mgble-bar .map-list{display:flex;flex-direction:column;gap:6px;max-height:150px;overflow-y:auto;margin-bottom:9px;}
+#mgble-bar .map-empty{color:#64748b;font-size:.84rem;text-align:center;padding:12px 4px;line-height:1.7;}
+#mgble-bar .map-rule{display:flex;align-items:center;gap:6px;background:#0f172a;border:1px solid #263449;border-radius:7px;padding:6px 8px;font-size:.82rem;}
+#mgble-bar .map-rule.off{opacity:.5;}
+#mgble-bar .map-rule .mr-desc{flex:1;color:#cbd5e1;font-family:ui-monospace,Consolas,monospace;word-break:break-all;line-height:1.4;}
+#mgble-bar .map-rule .mr-key{color:#38bdf8;font-weight:700;white-space:nowrap;}
+#mgble-bar .map-rule .mr-on{accent-color:#34d399;cursor:pointer;}
+#mgble-bar .map-rule .mr-del{background:transparent;border:none;color:#f87171;cursor:pointer;font-size:.9rem;padding:0 2px;line-height:1;}
+#mgble-bar .map-add{display:flex;align-items:center;gap:6px;margin-bottom:6px;}
+#mgble-bar .map-add .mgselect{flex:1;min-width:0;}
+#mgble-bar .mginput{width:58px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:8px;padding:6px 7px;font-family:inherit;font-size:.92rem;}
+#mgble-bar .map-lbl{color:#94a3b8;font-size:.86rem;white-space:nowrap;}
+#mgble-bar .map-last{color:#34d399;font-size:.82rem;font-family:ui-monospace,Consolas,monospace;min-height:1.2em;margin:5px 0 7px;word-break:break-all;}
+/* ---- 拨片直连（A/B × 上下 → 方向键） ---- */
+#mgble-bar .pick-drive{background:#0f172a;border:1px solid #263449;border-radius:9px;padding:8px 10px;margin-bottom:10px;}
+#mgble-bar .pick-drive.off{opacity:.55;}
+#mgble-bar .pick-head{display:flex;align-items:center;gap:6px;font-weight:700;font-size:.9rem;color:#e2e8f0;margin-bottom:7px;}
+#mgble-bar .pick-head .pd-toggle{margin-left:auto;display:flex;align-items:center;gap:3px;font-weight:400;font-size:.82rem;cursor:pointer;}
+#mgble-bar .pick-head .pd-on{accent-color:#34d399;cursor:pointer;}
+#mgble-bar .pick-grid{display:grid;grid-template-columns:1fr 1fr;gap:5px 8px;margin-bottom:7px;}
+#mgble-bar .pick-item{display:flex;align-items:center;gap:4px;font-size:.82rem;color:#cbd5e1;white-space:nowrap;}
+#mgble-bar .pick-item .mgselect{width:78px;flex:none;padding:3px 5px;font-size:.82rem;}
+#mgble-bar .pick-tune{display:flex;align-items:center;gap:5px;font-size:.82rem;color:#94a3b8;margin-bottom:5px;}
+#mgble-bar .pick-tune .mginput{width:46px;padding:3px 5px;font-size:.82rem;}
+#mgble-bar .pick-status{color:#7dd3fc;font-size:.82rem;font-family:ui-monospace,Consolas,monospace;min-height:1.2em;word-break:break-all;}
+.mgble-fab{position:fixed;left:12px;bottom:12px;z-index:201;width:44px;height:44px;border-radius:12px;border:1px solid #334155;display:none;
+  background:#1e293b;color:#38bdf8;font-size:1.25rem;cursor:pointer;box-shadow:0 6px 18px rgba(2,6,23,.5);}
+.mgble-backdrop{position:fixed;inset:0;background:rgba(2,6,23,.55);z-index:199;}
+@media (min-width:861px){
+  body.mgble-on{padding-left:52px;}
+  body.mgble-on.mgble-expanded{padding-left:380px;}
+}
+@media (max-width:860px){
+  .mgble-fab{display:block;}
+  #mgble-bar{width:min(380px,92vw);transform:translateX(-105%);}
+  #mgble-bar.mobile-open{transform:translateX(0);}
+  #mgble-bar.collapsed{width:min(380px,92vw);}
+  #mgble-bar.collapsed .mgble-title,#mgble-bar.collapsed .mgble-body,#mgble-bar.collapsed #mgble-dot{display:revert;}
+  #mgble-bar.collapsed .mgble-head{flex-direction:row;padding:12px 14px;}
+}
+`;
+
+const MGBLE_HTML = `
+  <div class="mgble-head">
+    <button id="mgble-toggle" title="收起 / 展开">&raquo;</button>
+    <span class="mgble-title">🔧 <b>BLE</b> 调试台</span>
+    <span id="mgble-dot" title="连接状态"></span>
+  </div>
+  <div class="mgble-body">
+    <section class="mgble-card">
+      <div class="mgble-card-title">① BLE 连接</div>
+      <div id="bleStatus" class="ble-status">点击扫描连接</div>
+      <div class="ble-key-box">
+        <div class="ble-key-title">🔑 密钥（运行时输入，源码不含）</div>
+        <input id="bleKeyEnc" class="mginput-key" type="text" placeholder="粘贴 MGK1. 开头的密文" spellcheck="false">
+        <input id="bleKeyPwd" class="mginput-key" type="password" placeholder="解密口令">
+        <div class="btn-row">
+          <button id="btnKeyUnlock" class="mgbtn tiny">解锁</button>
+          <label class="key-remember"><input id="keyRemember" type="checkbox"> 记住此设备</label>
+          <button id="btnKeyClear" class="mgbtn ghost tiny">清除</button>
+        </div>
+        <div id="keyStatus" class="ble-hint">未设置密钥，通知无法解密</div>
+        <details class="key-gen">
+          <summary>如何生成密文？（明文只在本机处理）</summary>
+          <input id="keyGenPlain" class="mginput-key" type="text" placeholder="明文 key：24 位 hex" spellcheck="false">
+          <input id="keyGenPwd" class="mginput-key" type="password" placeholder="设置口令">
+          <button id="btnKeyGen" class="mgbtn tiny">生成密文</button>
+          <div id="keyGenOut" class="key-out"></div>
+        </details>
+      </div>
+      <div class="row-line"><span>设备</span><span id="bleDeviceName" class="device-name">—</span></div>
+      <div class="btn-row">
+        <button id="btnBleConnect" class="mgbtn">扫描连接</button>
+        <button id="btnBleDisconnect" class="mgbtn danger hidden">断开</button>
+      </div>
+      <p class="ble-hint">LiberLive C/U 系列 · 服务 0x00FF · 仅订阅 0xA101 通知（不向设备写命令）</p>
+    </section>
+
+    <section class="mgble-card">
+      <div class="mgble-card-title">② 拨片直连 · 按键映射 <span id="mapCount" class="mgble-count"></span></div>
+      <div id="pickDrive" class="pick-drive">
+        <div class="pick-head">🎸 拨片直连 <label class="pd-toggle"><input id="pickOn" class="pd-on" type="checkbox" checked> 启用</label></div>
+        <div class="pick-grid">
+          <div class="pick-item"><span>A↑</span><select id="pickAu" class="mgselect"></select></div>
+          <div class="pick-item"><span>A↓</span><select id="pickAd" class="mgselect"></select></div>
+          <div class="pick-item"><span>B↑</span><select id="pickBu" class="mgselect"></select></div>
+          <div class="pick-item"><span>B↓</span><select id="pickBd" class="mgselect"></select></div>
+        </div>
+        <div class="pick-tune"><span>角度阈</span><input id="pickAng" class="mginput" type="number" min="2" max="90" value="8"><span>°</span><span>速度阈</span><input id="pickVel" class="mginput" type="number" min="10" max="500" value="50"><span>°/s</span></div>
+        <div class="pick-tune"><label><input id="pickRevA" type="checkbox"> A 反向</label><label><input id="pickRevB" type="checkbox"> B 反向</label></div>
+        <div id="pickStatus" class="pick-status">等待 noti_picks…</div>
+      </div>
+      <p class="ble-hint">A/B 拨片的上下拨动 → 方向键，从角度变化自动判向（固件同款判据）。<b>阈值调小=更灵敏，调大=更抗抖</b>；哪个拨片上下识别反了，就单独勾选它的「A 反向 / B 反向」。</p>
+      <div id="mgble-maplist" class="map-list"></div>
+      <div class="map-add">
+        <select id="mapTag" class="mgselect">
+          <option value="noti_picks">noti_picks</option>
+          <option value="noti_frets">noti_frets</option>
+          <option value="noti_basic">noti_basic</option>
+          <option value="noti_chord">noti_chord</option>
+          <option value="*">任意 noti_*</option>
+        </select>
+        <span class="map-lbl">字节</span><input id="mapIdx" class="mginput" type="number" min="0" max="31" value="0">
+      </div>
+      <div class="map-add">
+        <select id="mapOp" class="mgselect">
+          <option value="eq">等于 =</option><option value="ne">不等于 ≠</option>
+          <option value="gt">大于 &gt;</option><option value="lt">小于 &lt;</option>
+          <option value="any">有数据即触发</option>
+        </select>
+        <span class="map-lbl">值</span><input id="mapVal" class="mginput" type="number" min="0" max="255" value="1">
+      </div>
+      <div class="map-add">
+        <select id="mapKey" class="mgselect">
+          <option value="ArrowUp">↑ 上</option><option value="ArrowDown">↓ 下</option>
+          <option value="ArrowLeft">← 左</option><option value="ArrowRight">→ 右</option>
+          <option value=" ">空格</option><option value="w">W</option><option value="a">A</option>
+          <option value="s">S</option><option value="d">D</option><option value="p">P</option>
+          <option value="Enter">Enter</option><option value="1">1</option><option value="2">2</option>
+          <option value="3">3</option><option value="4">4</option>
+        </select>
+        <button id="btnMapAdd" class="mgbtn tiny">添加规则</button>
+      </div>
+      <div id="mapLast" class="map-last">等待通知…</div>
+      <p class="ble-hint">下方为自定义字节规则（可选）：通知类型 + 字节下标 + 条件 → 按键，所有游戏页通用。<code>noti_picks</code> 的字节注释见下方解析结果。</p>
+    </section>
+
+    <section class="mgble-card">
+      <div class="mgble-card-title">③ 解析结果
+        <span id="parsedCount" class="mgble-count">0 条</span>
+        <button id="btnClear" class="mgbtn ghost tiny">清空</button>
+      </div>
+      <div id="bleParsedView" class="parsed-body">
+        <div class="parsed-empty">按类别固定展示，最新数据原地刷新<br>
+          <code>noti_picks</code>（拨片）等主动通知以绿色 [noti] 标注</div>
+      </div>
+    </section>
+  </div>
+`;
+
+function injectSidebar() {
+  if (typeof document === 'undefined' || !document.body) return;
+  if (document.getElementById('mgble-bar')) return;
+
+  const style = document.createElement('style');
+  style.textContent = MGBLE_CSS;
+  document.head.appendChild(style);
+
+  const bar = document.createElement('aside');
+  bar.id = 'mgble-bar';
+  bar.innerHTML = MGBLE_HTML;
+  document.body.appendChild(bar);
+  document.body.classList.add('mgble-on');
+
+  // 展开/收起：桌面改宽度（52px 导轨常驻），移动端为抽屉
+  const isMobile = () => window.matchMedia && window.matchMedia('(max-width: 860px)').matches;
+  const toggleBtn = document.getElementById('mgble-toggle');
+  toggleBtn.addEventListener('click', () => {
+    if (isMobile()) {
+      bar.classList.remove('mobile-open');
+      removeBackdrop();
+    } else {
+      const collapsed = bar.classList.toggle('collapsed');
+      document.body.classList.toggle('mgble-expanded', !collapsed);
+      toggleBtn.innerHTML = collapsed ? '&laquo;' : '&raquo;';
+    }
+  });
+
+  // 移动端浮动按钮 + 遮罩抽屉
+  const fab = document.createElement('button');
+  fab.id = 'mgble-fab';
+  fab.className = 'mgble-fab';
+  fab.innerHTML = '🔧';
+  fab.title = 'BLE 调试台';
+  fab.addEventListener('click', () => {
+    if (bar.classList.contains('mobile-open')) {
+      bar.classList.remove('mobile-open');
+      removeBackdrop();
+    } else {
+      bar.classList.add('mobile-open');
+      const bd = document.createElement('div');
+      bd.className = 'mgble-backdrop';
+      bd.addEventListener('click', () => { bar.classList.remove('mobile-open'); removeBackdrop(); });
+      document.body.appendChild(bd);
+    }
+  });
+  document.body.appendChild(fab);
+  function removeBackdrop() {
+    const bd = document.querySelector('.mgble-backdrop');
+    if (bd) bd.remove();
+  }
+
+  // 默认态：桌面展开（导轨常驻），移动端收起为浮动按钮
+  if (isMobile()) {
+    fab.classList.remove('hidden');
+  } else {
+    document.body.classList.add('mgble-expanded');
+  }
+}
+
+/* =====================================================================
+ * 解析结果渲染：按类别固定槽位（分类显示 + 覆盖刷新，不追加、不滚动）
+ *   [noti] 主动通知按 tag 独立槽位（picks/frets/basic/chord 优先固定）
+ *   [native]/[enum] 回包按 tag 槽位
+ *   同一类新帧只覆盖该槽位内容并累加计数，卡片位置不变。
+ * ===================================================================== */
+const PARSED_SLOTS = new Map(); // key -> { el, count, rank }
+const SLOT_FIXED = [
+  ['noti:noti_picks', '拨片 noti_picks', 'noti'],
+  ['noti:noti_frets', '指板 noti_frets', 'noti'],
+  ['noti:noti_basic', '基础 noti_basic', 'noti'],
+  ['noti:noti_chord', '和弦 noti_chord', 'noti'],
+];
+const FIXED_LABEL = { 'noti:noti_picks': '拨片 noti_picks', 'noti:noti_frets': '指板 noti_frets',
+  'noti:noti_basic': '基础 noti_basic', 'noti:noti_chord': '和弦 noti_chord' };
+
+function slotRank(key) {
+  const i = SLOT_FIXED.findIndex(s => s[0] === key);
+  if (i >= 0) return i;
+  if (key.startsWith('noti:')) return 10;
+  return 20;
+}
+
+function classifySlot(title) {
+  const mNoti = /^\[noti\] (\S+)/.exec(title);
+  if (mNoti) {
+    const key = 'noti:' + mNoti[1];
+    return { key, label: FIXED_LABEL[key] || mNoti[1], kindCls: ' noti' };
+  }
+  const mCmd = /^\[(?:native|enum)\] (.+)$/.exec(title);
+  const label = mCmd ? mCmd[1] : title;
+  return { key: 'cmd:' + label, label, kindCls: '' };
+}
+
+function pushEntry(title, hexLine, rows, kind) {
+  const parsedView = document.getElementById('bleParsedView');
+  const parsedCountEl = document.getElementById('parsedCount');
+  if (!parsedView) return;
+  const empty = parsedView.querySelector('.parsed-empty');
+  if (empty) empty.remove();
+
+  const { key, label, kindCls } = classifySlot(title);
+  let slot = PARSED_SLOTS.get(key);
+  if (!slot) {
+    const el = document.createElement('div');
+    el.className = 'entry';
+    // 按 rank 稳定插入（同级按出现顺序）；卡片一经创建位置固定
+    const rank = slotRank(key);
+    let anchor = null;
+    for (const child of parsedView.children) {
+      const childSlot = [...PARSED_SLOTS.values()].find(s => s.el === child);
+      if (childSlot && childSlot.rank > rank) { anchor = child; break; }
+    }
+    parsedView.insertBefore(el, anchor);
+    slot = { el, count: 0, rank };
+    PARSED_SLOTS.set(key, slot);
+  }
+  slot.count++;
+
+  const shownRows = (rows && rows.length) ? rows.slice(0, 4) : [];
+  const rowsHtml = shownRows.length
+    ? `<div class="entry-rows">${shownRows.map(r => {
+        if (r[0] === '字节' && r[1] && Array.isArray(r[1].cells)) {
+          // 带语义注释的格子：上排「下标:值」青色，下排中文含义灰色
+          const cells = r[1].cells.map(pair =>
+            `<span class="bcell"><b>${escapeHtml(pair[0])}</b><i>${escapeHtml(pair[1] || '')}</i></span>`).join('');
+          return `<div class="byte-row"><span class="bcap">字节 · 下标:值 / 含义</span><div class="byte-grid">${cells}</div>`
+            + (r[1].ellipsis ? '<div class="entry-more">…省略超长部分</div>' : '') + '</div>';
+        }
+        if (r[0] === '字节' && typeof r[1] === 'string') {
+          const cells = r[1].split(/\s+/).filter(Boolean)
+            .map(c => `<span class="bcell">${escapeHtml(c)}</span>`).join('');
+          return `<div class="byte-row"><span class="bcap">字节</span><div class="byte-grid">${cells}</div></div>`;
+        }
+        return `<div class="erow"><span class="k">${escapeHtml(r[0])}</span><span class="v">${escapeHtml(r[1])}</span></div>`;
+      }).join('')}</div>`
+      + (rows.length > shownRows.length ? `<div class="entry-more">…另 ${rows.length - shownRows.length} 项</div>` : '')
+    : '';
+  const hexHtml = hexLine && hexLine !== '(无厂商/服务数据)'
+    ? `<div class="entry-hex" title="${escapeHtml(hexLine)}">${escapeHtml(hexLine)}</div>`
+    : (!shownRows.length ? `<div class="entry-hex">（无可显示数据）</div>` : '');
+
+  // 覆盖刷新：只改本槽位内容，不新增节点 → 列表长度恒定，无滚动刷新
+  slot.el.innerHTML = `
+    <div class="entry-head">
+      <span class="entry-tag${kindCls}">${escapeHtml(label)}<span class="entry-n">×${slot.count}</span></span>
+      <span class="entry-ts">${nowStr()}</span>
+    </div>
+    ${hexHtml}
+    ${rowsHtml}
+  `;
+  if (parsedCountEl) {
+    const n = parseInt(parsedCountEl.textContent, 10) || 0;
+    parsedCountEl.textContent = (n + 1) + ' 条';
+  }
+}
+
+/* =====================================================================
+ * 按键映射：noti_* 通知的原始字节 → 游戏键盘事件
+ * 规则结构 { tag, idx, op, val, key, on }，持久化在 localStorage（所有游戏页共用）
+ * ===================================================================== */
+const KEYMAP_STORE = 'mgble.keymap.v1';
+const OP_LABEL = { eq: '=', ne: '≠', gt: '>', lt: '<', any: '有数据' };
+const OP_FN = { eq: (a, b) => a === b, ne: (a, b) => a !== b, gt: (a, b) => a > b, lt: (a, b) => a < b };
+const KEY_LABEL = {
+  'ArrowUp': '↑', 'ArrowDown': '↓', 'ArrowLeft': '←', 'ArrowRight': '→',
+  ' ': '空格', 'w': 'W', 'a': 'A', 's': 'S', 'd': 'D', 'p': 'P',
+  'Enter': 'Enter', '1': '1', '2': '2', '3': '3', '4': '4'
+};
+let keyRules = [];
+const keyLastFire = Object.create(null);
+
+function loadKeyMap() {
+  try {
+    const raw = (typeof localStorage !== 'undefined') ? localStorage.getItem(KEYMAP_STORE) : null;
+    const arr = raw ? JSON.parse(raw) : [];
+    keyRules = Array.isArray(arr) ? arr.filter(r => r && r.tag && r.key) : [];
+  } catch (e) { keyRules = []; }
+}
+function saveKeyMap() {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(KEYMAP_STORE, JSON.stringify(keyRules));
+  } catch (e) { /* 隐私模式等场景忽略 */ }
+}
+
+function ruleTagMatches(ruleTag, tag) {
+  return ruleTag === '*' ? String(tag).indexOf('noti_') === 0 : ruleTag === tag;
+}
+
+// 派发一次短按（keydown + 延迟 keyup），兼容监听 keyup 的游戏
+function fireKey(key) {
+  const fire = (type) => {
+    try {
+      const e = new KeyboardEvent(type, { key, bubbles: true, cancelable: true });
+      document.dispatchEvent(e);
+    } catch (err) {
+      const e = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(e, 'key', { value: key });
+      document.dispatchEvent(e);
+    }
+  };
+  fire('keydown');
+  setTimeout(() => fire('keyup'), 60);
+}
+
+// 通知到达时匹配所有规则；同一规则 120ms 内不重复触发，避免高频通知刷屏
+function applyKeyMapping(tag, bytes) {
+  const hits = [];
+  const now = Date.now();
+  for (let i = 0; i < keyRules.length; i++) {
+    const r = keyRules[i];
+    if (r.on === false || !ruleTagMatches(r.tag, tag)) continue;
+    const idx = Math.max(0, parseInt(r.idx, 10) || 0);
+    const op = (r.op === 'any' || r.op in OP_FN) ? r.op : 'eq';
+    const val = parseInt(r.val, 10) || 0;
+    const match = op === 'any' ? bytes.length > 0 : (idx < bytes.length && OP_FN[op](bytes[idx], val));
+    if (!match) continue;
+    hits.push({ tag, index: i, key: r.key, byte: idx, value: bytes[idx], op });
+    if (now - (keyLastFire[i] || 0) >= 120) {
+      fireKey(r.key);
+      keyLastFire[i] = now;
+    }
+  }
+  if (hits.length) {
+    const lastEl = document.getElementById('mapLast');
+    if (lastEl) {
+      const h = hits[hits.length - 1];
+      lastEl.textContent = `命中 ${h.tag}[${h.byte}] ${OP_LABEL[h.op]}${h.value} → ${KEY_LABEL[h.key] || h.key}`;
+    }
+  }
+  return hits;
+}
+
+function renderMapList() {
+  const list = document.getElementById('mgble-maplist');
+  const countEl = document.getElementById('mapCount');
+  if (countEl) countEl.textContent = keyRules.length ? keyRules.length + ' 条' : '';
+  if (!list) return;
+  if (!keyRules.length) {
+    list.innerHTML = '<div class="map-empty">暂无规则 · 在下方添加<br>通知字节条件 → 游戏按键</div>';
+    return;
+  }
+  list.innerHTML = '';
+  keyRules.forEach((r, i) => {
+    const row = document.createElement('div');
+    row.className = 'map-rule' + (r.on === false ? ' off' : '');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox'; cb.className = 'mr-on'; cb.checked = r.on !== false;
+    cb.addEventListener('change', () => { keyRules[i].on = cb.checked; saveKeyMap(); renderMapList(); });
+    const desc = document.createElement('span');
+    desc.className = 'mr-desc';
+    const cond = r.op === 'any' ? '有数据' : `${OP_LABEL[r.op] || r.op}${r.val}`;
+    desc.textContent = `${r.tag}[${r.idx}] ${cond}`;
+    const key = document.createElement('span');
+    key.className = 'mr-key';
+    key.textContent = '→ ' + (KEY_LABEL[r.key] || r.key);
+    const del = document.createElement('button');
+    del.className = 'mr-del'; del.title = '删除规则'; del.textContent = '×';
+    del.addEventListener('click', () => { keyRules.splice(i, 1); saveKeyMap(); renderMapList(); });
+    row.append(cb, desc, key, del);
+    list.appendChild(row);
+  });
+}
+
+/* =====================================================================
+ * 拨片直连：noti_picks 角度序列 → A/B × 上下拨 → 方向键
+ * 复刻 C2/Neo 固件 pick_check.c 判据（mod_config.h: ZERO_ANGLE=8°, ZERO_VEL=50°/s）。
+ * 固件判定好的拨片事件不通过 BLE 上报（noti_picks 只有原始角度），故在 Web 端自行判向。
+ * ===================================================================== */
+const PICK_STORE = 'mgble.pick.v1';
+const PICK_KEYS = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', 'w', 'a', 's', 'd', 'p', 'Enter', '1', '2', '3', '4'];
+const PICK_DEFAULT = { Au: 'ArrowUp', Ad: 'ArrowDown', Bu: 'ArrowLeft', Bd: 'ArrowRight' };
+let pickCfg = { on: true, ang: 8, vel: 50, revA: false, revB: false, keys: Object.assign({}, PICK_DEFAULT) };
+const pickCh = [null, null];
+
+function pickNum(v, lo, hi, def) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : def;
+}
+function wrap180(d) {
+  while (d > 180) d -= 360;
+  while (d < -180) d += 360;
+  return d;
+}
+function f32le(bytes, off) {
+  if (!bytes || off + 4 > bytes.length) return null;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset + off, 4);
+  const v = dv.getFloat32(0, true);
+  return Number.isFinite(v) ? v : null;
+}
+function loadPickCfg() {
+  try {
+    const raw = localStorage.getItem(PICK_STORE);
+    const o = raw ? JSON.parse(raw) : null;
+    if (!o || typeof o !== 'object') return;
+    pickCfg.on = o.on !== false;
+    pickCfg.ang = pickNum(o.ang, 2, 90, 8);
+    pickCfg.vel = pickNum(o.vel, 10, 500, 50);
+    // 兼容旧版单一 rev：迁移到 A/B 各自反向（旧配置两路一起翻）
+    if (o.revA !== undefined || o.revB !== undefined) {
+      pickCfg.revA = !!o.revA;
+      pickCfg.revB = !!o.revB;
+    } else {
+      pickCfg.revA = pickCfg.revB = !!o.rev;
+    }
+    if (o.keys) {
+      for (const k of ['Au', 'Ad', 'Bu', 'Bd']) {
+        if (PICK_KEYS.indexOf(o.keys[k]) >= 0) pickCfg.keys[k] = o.keys[k];
+      }
+    }
+  } catch (e) { /* 隐私模式忽略 */ }
+}
+function savePickCfg() {
+  try { localStorage.setItem(PICK_STORE, JSON.stringify(pickCfg)); } catch (e) {}
+}
+function resetPickState() {
+  pickCh[0] = pickCh[1] = null;
+  const el = document.getElementById('pickStatus');
+  if (el) el.textContent = '等待 noti_picks…';
+}
+function firePick(ch, dir) {
+  const id = ch === 0 ? (dir > 0 ? 'Ad' : 'Au') : (dir > 0 ? 'Bd' : 'Bu');
+  const key = pickCfg.keys[id];
+  if (!key) return;
+  fireKey(key);
+  const label = KEY_LABEL[key] || key;
+  const lastEl = document.getElementById('mapLast');
+  if (lastEl) lastEl.textContent = `拨片 ${ch ? 'B' : 'A'} ${dir > 0 ? '下拨' : '上拨'} → ${label}`;
+  dispatch('ble-pick', { channel: ch ? 'B' : 'A', dir: dir > 0 ? 'down' : 'up', key, label });
+}
+
+// 每帧 noti_picks：angle0=A 拨片、angle1=B 拨片（f32 小端，单位度）
+function feedPickDriver(tag, bytes) {
+  if (tag !== 'noti_picks' || !pickCfg.on) return;
+  const a0 = f32le(bytes, 1), a1 = f32le(bytes, 5);
+  if (a0 === null) return;
+  const now = Date.now();
+  const angles = [a0, a1];
+  const parts = [];
+  for (let ch = 0; ch < 2; ch++) {
+    const angle = angles[ch];
+    if (angle === null || (ch === 1 && angle === 0 && a1 === 0)) {
+      parts.push((ch ? 'B' : 'A') + ':—');
+      continue;
+    }
+    let st = pickCh[ch];
+    if (!st) {
+      st = pickCh[ch] = { base: angle, pos: 0, vel: 0, trig: 0, hist: [{ t: now, p: 0 }], lastFire: 0, angle };
+      parts.push((ch ? 'B' : 'A') + ':' + angle.toFixed(1) + '°');
+      continue;
+    }
+    st.angle = angle;
+    // pos = 相对动态基线的角度偏移（处理 359°→0° 环绕）
+    const pos = wrap180(angle - st.base);
+    st.pos = pos;
+    st.hist.push({ t: now, p: pos });
+    while (st.hist.length > 2 && now - st.hist[0].t > 120) st.hist.shift();
+    const span = now - st.hist[0].t;
+    // 窗口平均速度（与固件口径一致：净位移 ÷ 时长），°/s
+    st.vel = span > 0 ? (pos - st.hist[0].p) * 1000 / span : 0;
+
+    const A = pickCfg.ang, V = pickCfg.vel;
+    if (Math.abs(pos) < A * 0.75) st.trig = 0;       // 回零才允许再次触发（固件同款）
+    let dir = 0;
+    if (st.trig === 0) {
+      if (pos > A && st.vel > V) dir = 1;             // 下拨：pos>+8° 且 vel>+50°/s
+      else if (pos < -A && st.vel < -V) dir = -1;     // 上拨：pos<-8° 且 vel<-50°/s
+    }
+    if (dir !== 0) {
+      st.trig = dir;
+      if (now - st.lastFire >= 150) {
+        st.lastFire = now;
+        const rev = ch === 0 ? pickCfg.revA : pickCfg.revB;
+        firePick(ch, rev ? -dir : dir);
+      }
+    }
+    // 静止时缓慢跟随基线，抵消长期零点漂移；拨动中不跟随，避免阈值被"追平"
+    if (Math.abs(pos) < A * 0.5) st.base = wrap180(st.base + pos * 0.02);
+    parts.push((ch ? 'B' : 'A') + ':' + angle.toFixed(1) + '°' + (st.trig > 0 ? '↓' : st.trig < 0 ? '↑' : '·'));
+  }
+  const el = document.getElementById('pickStatus');
+  if (el) el.textContent = parts.join('  ');
+}
+
+function initPickUI() {
+  loadPickCfg();
+  ['pickAu', 'pickAd', 'pickBu', 'pickBd'].forEach((id) => {
+    const sel = document.getElementById(id);
+    if (!sel) return;
+    const cfgKey = id.slice(4); // pickAu -> Au
+    sel.innerHTML = PICK_KEYS.map(k => `<option value="${k}">${KEY_LABEL[k] || k}</option>`).join('');
+    sel.value = pickCfg.keys[cfgKey];
+    sel.addEventListener('change', () => { pickCfg.keys[cfgKey] = sel.value; savePickCfg(); });
+  });
+  const bind = (id, ev, fn) => { const el = document.getElementById(id); if (el) el.addEventListener(ev, fn); };
+  bind('pickOn', 'change', (e) => {
+    pickCfg.on = e.target.checked;
+    savePickCfg();
+    const box = document.getElementById('pickDrive');
+    if (box) box.classList.toggle('off', !pickCfg.on);
+    if (!pickCfg.on) resetPickState();
+  });
+  bind('pickAng', 'change', (e) => { pickCfg.ang = pickNum(e.target.value, 2, 90, 8); e.target.value = pickCfg.ang; savePickCfg(); });
+  bind('pickVel', 'change', (e) => { pickCfg.vel = pickNum(e.target.value, 10, 500, 50); e.target.value = pickCfg.vel; savePickCfg(); });
+  bind('pickRevA', 'change', (e) => { pickCfg.revA = e.target.checked; savePickCfg(); });
+  bind('pickRevB', 'change', (e) => { pickCfg.revB = e.target.checked; savePickCfg(); });
+  const onEl = document.getElementById('pickOn'); if (onEl) onEl.checked = pickCfg.on;
+  const angEl = document.getElementById('pickAng'); if (angEl) angEl.value = pickCfg.ang;
+  const velEl = document.getElementById('pickVel'); if (velEl) velEl.value = pickCfg.vel;
+  const revAEl = document.getElementById('pickRevA'); if (revAEl) revAEl.checked = pickCfg.revA;
+  const revBEl = document.getElementById('pickRevB'); if (revBEl) revBEl.checked = pickCfg.revB;
+  const box = document.getElementById('pickDrive'); if (box) box.classList.toggle('off', !pickCfg.on);
+}
+
+// TLVC 回包/通知帧 → 结构化条目 + 事件派发（游戏可监听 ble-notice / device-reply）
+function renderReplyEntry(tag, tagBytes, text) {
+  const isNoti = typeof tag === 'string' && tag.startsWith('noti_');
+  const isEnum = tagBytes && tagBytes.length === 1 && tag.charCodeAt(0) < 32;
+  const title = isNoti ? `[noti] ${tag}`
+    : isEnum ? `[enum] 0x${tagBytes[0].toString(16).padStart(2, '0')}`
+    : `[native] ${tag || '(unknown)'}`;
+  const bytes = textToBytes(text);
+  const hex = bytesToHex(bytes, 128);
+  const parsed = parseBleReplyValue(tag, text);
+  let rows = null;
+  if (parsed) {
+    rows = splitTopLevelFields(parsed).map(field => {
+      const eq = field.indexOf('=');
+      return eq > 0 ? [field.slice(0, eq).trim(), field.slice(eq + 1).trim()] : ['', field];
+    });
+  } else if (isPrintableAscii(text) && text.trim()) {
+    rows = [['text', text.trim().slice(0, 200)]];
+  }
+  // 通知附「下标:值 / 字节含义」视图，供按键映射配置字节位置（每排 4 格：0~3 / 4~7 / …）
+  // 三类主要通知按固件结构体逐字节注释；其余通知保留通用字节串。上限 64 防刷屏。
+  if (isNoti && bytes.length) {
+    const info = describeNotify(tag, bytes);
+    if (info) {
+      rows = [['字节', { cells: info.cells, ellipsis: info.ellipsis }]].concat(info.rows, rows || []);
+    } else {
+      const idxLine = Array.from(bytes.slice(0, 64), (v, i) => `${i}:${v.toString(16).padStart(2, '0')}`).join(' ');
+      rows = [['字节', idxLine + (bytes.length > 64 ? ' …' : '')]].concat(rows || []);
+    }
+  }
+  pushEntry(title, hex, rows, isNoti ? 'noti' : '');
+  if (isNoti) {
+    feedPickDriver(tag, bytes);
+    const hits = applyKeyMapping(tag, bytes);
+    dispatch('ble-notice', { tag, text, bytes, hits });
+  } else {
+    dispatch('device-reply', { tag, text });
+  }
+}
+
+/* ---------- 入向帧累积 + 解析（0xA101 通知） ---------- */
+let bleInBuf = new Uint8Array(0);
+
+function processIncoming(chunk) {
+  checkAuthExpiry();  // 后台标签页定时器可能被节流，收帧时再兜底检查一次
+  if (!bleKey) {
+    bleSetStatus('密钥未解锁或已到期，请重新点「解锁」', 'err');
+    return [];
+  }
+  const merged = new Uint8Array(bleInBuf.length + chunk.length);
+  merged.set(bleInBuf, 0);
+  merged.set(chunk, bleInBuf.length);
+  const { frames, rest } = tlvcParse(merged, bleKey);
+  bleInBuf = rest;
+  for (const f of frames) renderReplyEntry(f.tag, f.tagBytes, f.text);
+  return frames;
+}
+
+/* =====================================================================
+ * BLE 连接（仅订阅通知，绝不写命令）
+ * ===================================================================== */
+let bleDevice = null;
+let bleServer = null;
+let bleNotifyChar = null;
+let bleConnected = false;
+let bleDeviceName = '';
+let connGen = 0;  // 连接代际：防止旧的 disconnected 回调干扰新连接
+
+function bleSetStatus(text, cls) {
+  const el = document.getElementById('bleStatus');
+  if (el) {
+    el.textContent = text;
+    el.className = 'ble-status' + (cls ? ' ' + cls : '');
+  }
+  const nameEl = document.getElementById('bleDeviceName');
+  if (nameEl) nameEl.textContent = bleConnected ? bleDeviceName : '—';
+  const dot = document.getElementById('mgble-dot');
+  if (dot) dot.classList.toggle('on', bleConnected);
+  const connBtn = document.getElementById('btnBleConnect');
+  const discBtn = document.getElementById('btnBleDisconnect');
+  if (connBtn) connBtn.classList.toggle('hidden', bleConnected);
+  if (discBtn) discBtn.classList.toggle('hidden', !bleConnected);
+  dispatch('ble-connection-state', { connected: bleConnected, name: bleDeviceName });
+}
+
+function onDisconnected() {
+  bleConnected = false;
+  bleNotifyChar = bleServer = null;
+  bleInBuf = new Uint8Array(0);
+  resetPickState();
+  bleSetStatus('已断开（设备可能已被其它页面/应用占用）', '');
+}
+
+// GATT 链路建立后取服务/特征，带短重试（链路刚连上偶发未就绪）
+async function gattSetup(device) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const server = await device.gatt.connect();
+      const service = await server.getPrimaryService(BLE_SERVICE_UUID);
+      const notifyChar = await service.getCharacteristic(BLE_NOTIFY_UUID);
+      await notifyChar.startNotifications();
+      return { server, notifyChar };
+    } catch (err) {
+      const msg = String((err && err.message) || err);
+      if (attempt < 2 && /disconnect|not ready|retrieve service|gatt/i.test(msg)) {
+        await new Promise(r => setTimeout(r, 250 * (attempt + 1)));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error('GATT 连接重试失败');
+}
+
+async function bleScanAndConnect() {
+  if (!navigator.bluetooth) {
+    bleSetStatus('不支持 Web Bluetooth', 'err');
+    return;
+  }
+  const gen = ++connGen;
+  try {
+    bleSetStatus('请选择设备（扫描 LiberLive C/U 系列…）', '');
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: BLE_NAME_PREFIX }],
+      optionalServices: [BLE_SERVICE_UUID],
+    });
+    if (!device || gen !== connGen) return;
+    bleDevice = device;
+    bleDeviceName = device.name || '(未知)';
+
+    const { server, notifyChar } = await gattSetup(device);
+    if (gen !== connGen) return; // 期间发起了新连接，放弃本次结果
+    bleServer = server;
+    bleNotifyChar = notifyChar;
+
+    // 断开监听只挂一次，且只处理当前代际
+    bleDevice.addEventListener('gattserverdisconnected', () => {
+      if (gen === connGen) onDisconnected();
+    });
+    bleNotifyChar.addEventListener('characteristicvaluechanged', (e) => {
+      if (gen !== connGen) return;
+      const v = e.target.value;
+      processIncoming(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+    });
+
+    bleConnected = true;
+    bleSetStatus('已连接 ' + bleDeviceName + ' · 正在接收通知', 'ok');
+  } catch (e) {
+    if (gen !== connGen) return;
+    const msg = (e && e.message) ? e.message : String(e);
+    if (/User cancelled|cancelled/i.test(msg)) {
+      bleSetStatus('已取消选择', '');
+    } else if (/disconnect|retrieve service|occupied|in use/i.test(msg)) {
+      bleSetStatus('连接被拒绝：设备可能已被其它标签页/应用占用，请关闭其它 BLE 连接后重试', 'err');
+    } else {
+      bleSetStatus('连接失败：' + msg, 'err');
+    }
+    bleConnected = false;
+    bleNotifyChar = bleServer = null;
+  }
+}
+
+async function bleDisconnect() {
+  connGen++; // 让在途的连接/回调失效
+  try {
+    if (bleDevice && bleDevice.gatt && bleDevice.gatt.connected) {
+      await bleDevice.gatt.disconnect();
+    }
+  } catch (e) { /* 忽略断开异常 */ }
+  onDisconnected();
+  bleSetStatus('已断开', '');
+}
+
+/* =====================================================================
+ * 密钥 UI：密文解锁 + 本机记忆
+ * ===================================================================== */
+const AUTH_EXPIRED_MSG = '授权已到期（72 小时），请重新联系管理员获取密文和口令';
+function keyStatus(text, err) {
+  const el = document.getElementById('keyStatus');
+  if (el) {
+    el.textContent = text;
+    el.className = 'ble-hint' + (err ? ' err' : '');
+  }
+}
+function expireAuth() {
+  bleKey = null;
+  keyUnlockedAt = 0;
+  lastAuthMinute = -1;
+  try { localStorage.removeItem(KEY_STORE); } catch (e) { /* 忽略 */ }
+  // 清空输入框与勾选，逼对方必须重新输入管理员新发的密文与口令
+  ['bleKeyEnc', 'bleKeyPwd'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+  const remember = document.getElementById('keyRemember');
+  if (remember) remember.checked = false;
+  keyStatus(AUTH_EXPIRED_MSG, true);
+}
+function authRemainText() {
+  if (!bleKey || !keyUnlockedAt) return '未解锁';
+  const left = AUTH_TTL_MS - (Date.now() - keyUnlockedAt);
+  const h = Math.floor(left / 3600000);
+  const m = Math.floor((left % 3600000) / 60000);
+  return '已解锁 · 剩余 ' + h + ' 小时 ' + m + ' 分';
+}
+let lastAuthMinute = -1;
+function checkAuthExpiry() {
+  if (!bleKey || !keyUnlockedAt) return false;
+  if (Date.now() - keyUnlockedAt < AUTH_TTL_MS) {
+    const minute = Math.floor(Date.now() / 60000);
+    if (minute !== lastAuthMinute) {  // 通知帧高频到达，状态文本每分钟刷一次即可
+      lastAuthMinute = minute;
+      keyStatus(authRemainText(), false);
+    }
+    return false;
+  }
+  expireAuth();
+  return true;
+}
+async function unlockKey(enc, pwd, remember, unlockedAt) {
+  try {
+    bleKey = await decryptKey(enc, pwd);
+    // unlockedAt 仅用于刷新页面的记忆恢复：保留原点，避免反复刷新无限续期
+    keyUnlockedAt = unlockedAt || Date.now();
+    lastAuthMinute = -1;
+    keyStatus(authRemainText() + (remember ? '（已记住此设备）' : ''), false);
+    if (remember) {
+      try { localStorage.setItem(KEY_STORE, JSON.stringify({ enc, pwd, unlockedAt: keyUnlockedAt })); } catch (e) { /* 隐私模式忽略 */ }
+    }
+    return true;
+  } catch (e) {
+    bleKey = null;
+    keyUnlockedAt = 0;
+    keyStatus('解锁失败：' + ((e && e.message) ? e.message : String(e)), true);
+    return false;
+  }
+}
+function bindKeyUI() {
+  const $ = id => document.getElementById(id);
+  const val = id => { const el = $(id); return el ? String(el.value).trim() : ''; };
+
+  const unlockBtn = $('btnKeyUnlock');
+  if (unlockBtn) unlockBtn.addEventListener('click', () => unlockKey(val('bleKeyEnc'), val('bleKeyPwd'), !!($('keyRemember') && $('keyRemember').checked)));
+  const clearBtn = $('btnKeyClear');
+  if (clearBtn) clearBtn.addEventListener('click', () => {
+    bleKey = null;
+    keyUnlockedAt = 0;
+    try { localStorage.removeItem(KEY_STORE); } catch (e) { /* 忽略 */ }
+    ['bleKeyEnc', 'bleKeyPwd', 'keyGenPlain', 'keyGenPwd', 'keyGenOut'].forEach(id => { if ($(id)) $(id).value = ''; });
+    if ($('keyRemember')) $('keyRemember').checked = false;
+    keyStatus('已清除，请重新输入密文', false);
+  });
+  const genBtn = $('btnKeyGen');
+  if (genBtn) genBtn.addEventListener('click', async () => {
+    try {
+      const enc = await encryptKey(hexToKey(val('keyGenPlain')), val('keyGenPwd'));
+      if ($('keyGenOut')) $('keyGenOut').textContent = enc;
+      if ($('bleKeyEnc')) $('bleKeyEnc').value = enc;
+      if ($('bleKeyPwd')) $('bleKeyPwd').value = val('keyGenPwd');
+      keyStatus('密文已生成并填入上方，点「解锁」即可', false);
+    } catch (e) {
+      if ($('keyGenOut')) $('keyGenOut').textContent = '生成失败：' + ((e && e.message) ? e.message : String(e));
+    }
+  });
+
+  // 本机记忆：自动回填并解锁；已超 72h 则不自动解锁，需重新点「解锁」生效
+  try {
+    const raw = localStorage.getItem(KEY_STORE);
+    if (raw) {
+      const obj = JSON.parse(raw);
+      if (obj && obj.enc && obj.pwd) {
+        const at = Number(obj.unlockedAt) || 0;
+        if (at && Date.now() - at >= AUTH_TTL_MS) {
+          expireAuth();  // 到期：连同本机记忆一起清掉，必须重新输入
+        } else {
+          if ($('bleKeyEnc')) $('bleKeyEnc').value = obj.enc;
+          if ($('bleKeyPwd')) $('bleKeyPwd').value = obj.pwd;
+          if ($('keyRemember')) $('keyRemember').checked = true;
+          unlockKey(obj.enc, obj.pwd, true, at);
+        }
+      }
+    }
+  } catch (e) { keyStatus('记忆密钥读取失败，请重新输入密文', true); }
+
+  // 页面长时间不关也要到期：每 30s 检查一次
+  setInterval(checkAuthExpiry, 30000);
+}
+
+/* =====================================================================
+ * 事件绑定 + 对外 API + 自动注入
+ * ===================================================================== */
+function bindUI() {
+  bindKeyUI();
+  const on = (id, ev, fn) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener(ev, fn);
+  };
+
+  on('btnBleConnect', 'click', bleScanAndConnect);
+  on('btnBleDisconnect', 'click', bleDisconnect);
+
+  // 按键映射规则 + 拨片直连
+  loadKeyMap();
+  renderMapList();
+  initPickUI();
+  on('btnMapAdd', 'click', () => {
+    const val = (id) => { const el = document.getElementById(id); return el ? el.value : ''; };
+    keyRules.push({
+      tag: val('mapTag') || 'noti_picks',
+      idx: Math.max(0, parseInt(val('mapIdx'), 10) || 0),
+      op: val('mapOp') || 'eq',
+      val: Math.max(0, Math.min(255, parseInt(val('mapVal'), 10) || 0)),
+      key: val('mapKey') || 'ArrowUp',
+      on: true,
+    });
+    saveKeyMap();
+    renderMapList();
+    const lastEl = document.getElementById('mapLast');
+    if (lastEl) lastEl.textContent = '规则已添加（自动保存到本机）';
+  });
+
+  on('btnClear', 'click', () => {
+    const parsedView = document.getElementById('bleParsedView');
+    const parsedCountEl = document.getElementById('parsedCount');
+    PARSED_SLOTS.clear();
+    if (parsedView) {
+      parsedView.innerHTML = '<div class="parsed-empty">按类别固定展示，最新数据原地刷新<br>连接设备后，收到的主动通知显示在这里</div>';
+    }
+    if (parsedCountEl) parsedCountEl.textContent = '0 条';
+    const lastEl = document.getElementById('mapLast');
+    if (lastEl) lastEl.textContent = '等待通知…';
+  });
+
+  // 环境自检提示
+  if (!navigator.bluetooth) {
+    bleSetStatus('当前环境不支持 Web Bluetooth', 'err');
+  }
+}
+
+// 对外 API：被动接收通知，游戏可订阅 window 事件（ble-notice / ble-connection-state）
+window.MiniGameBLE = {
+  get connected() { return bleConnected; },
+  get deviceName() { return bleDeviceName; },
+  get keyRules() { return keyRules.slice(); },
+  reloadKeyMap: () => { loadKeyMap(); renderMapList(); },
+  get pickEnabled() { return pickCfg.on; },
+  get pickState() {
+    return pickCh.map((s) => s ? { angle: s.angle, pos: s.pos, vel: s.vel, trig: s.trig } : null);
+  },
+  toggle: () => { const t = document.getElementById('mgble-toggle'); if (t) t.click(); },
+};
+
+// 自动注入（脚本置于 </body> 前，body 已就绪；兜底走 DOMContentLoaded）
+if (typeof document !== 'undefined') {
+  if (document.body) {
+    injectSidebar();
+    bindUI();
+  } else {
+    document.addEventListener('DOMContentLoaded', () => { injectSidebar(); bindUI(); });
+  }
+}

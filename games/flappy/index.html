@@ -30,13 +30,20 @@
   </div>
   <p class="hint">每穿过一组管道 +1 分，撞到管道或地面就结束</p>
 </div>
+<script src="../../assets/difficulty.js"></script>
 <script>
 (() => {
   const W = 420, H = 600, GROUND = 64;
   const $ = id => document.getElementById(id);
   const cv = $('board'), ctx = cv.getContext('2d');
   const BEST_KEY = 'flappy_best';
-  const GAP = 158, PIPE_W = 64, SPEED = 2.6;
+  const PIPE_W = 64;
+  // 难度=管道间隙/飞行速度/重力/扇翅力度/管道间隔
+  const Diff = MiniGameDiff.create('flappy', {
+    easy:   {name: '轻松', gap: 250, speed: 1.6, gravity: 0.30, flap: -8.0, interval: 135},
+    normal: {name: '标准', gap: 205, speed: 2.0, gravity: 0.34, flap: -7.6, interval: 112},
+    hard:   {name: '极限', gap: 158, speed: 2.6, gravity: 0.42, flap: -7.2, interval: 95},
+  });
   let bird, pipes, score, playing = false, dead = false, raf, frame;
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
 
@@ -51,21 +58,22 @@
 
   function flap() {
     if (!playing) return;
-    bird.vy = -7.2;
+    bird.vy = Diff.cfg().flap;
   }
 
   function step() {
     frame++;
-    bird.vy += 0.42;
+    const c = Diff.cfg();
+    bird.vy += c.gravity;
     bird.y += bird.vy;
     bird.rot = Math.max(-0.5, Math.min(1.2, bird.vy / 10));
 
-    if (frame % 95 === 0) {
-      const top = 60 + Math.random() * (H - GROUND - GAP - 130);
-      pipes.push({x: W + PIPE_W, top, passed: false});
+    if (frame % c.interval === 0) {
+      const top = 60 + Math.random() * Math.max(10, (H - GROUND - c.gap - 130));
+      pipes.push({x: W + PIPE_W, top, gap: c.gap, passed: false});
     }
     for (const p of pipes) {
-      p.x -= SPEED;
+      p.x -= c.speed;
       if (!p.passed && p.x + PIPE_W < bird.x - bird.r) {
         p.passed = true;
         score++;
@@ -78,7 +86,7 @@
     if (bird.y + bird.r > H - GROUND || bird.y - bird.r < 0) return gameOver();
     for (const p of pipes) {
       if (bird.x + bird.r > p.x && bird.x - bird.r < p.x + PIPE_W &&
-          (bird.y - bird.r < p.top || bird.y + bird.r > p.top + GAP)) return gameOver();
+          (bird.y - bird.r < p.top || bird.y + bird.r > p.top + p.gap)) return gameOver();
     }
     draw();
     raf = requestAnimationFrame(step);
@@ -95,10 +103,10 @@
     for (const p of pipes) {
       ctx.fillStyle = '#16a34a';
       ctx.fillRect(p.x, 0, PIPE_W, p.top);
-      ctx.fillRect(p.x, p.top + GAP, PIPE_W, H - GROUND - p.top - GAP);
+      ctx.fillRect(p.x, p.top + p.gap, PIPE_W, H - GROUND - p.top - p.gap);
       ctx.fillStyle = '#15803d';
       ctx.fillRect(p.x - 4, p.top - 22, PIPE_W + 8, 22);
-      ctx.fillRect(p.x - 4, p.top + GAP, PIPE_W + 8, 22);
+      ctx.fillRect(p.x - 4, p.top + p.gap, PIPE_W + 8, 22);
     }
     // 地面
     ctx.fillStyle = '#d9b26a';
@@ -147,7 +155,7 @@
     reset();
     playing = true;
     $('overlay').classList.add('hidden');
-    bird.vy = -7.2;
+    bird.vy = Diff.cfg().flap;
     raf = requestAnimationFrame(step);
   }
 
@@ -159,7 +167,7 @@
   });
   document.addEventListener('pointerdown', e => {
     if (e.target.closest?.('a, button')) return;
-    flap();
+    playing ? flap() : start();
   });
 
   $('ov-btn').addEventListener('click', start);
@@ -167,5 +175,6 @@
   draw();
 })();
 </script>
+<script src="../../assets/ble.js"></script>
 </body>
 </html>

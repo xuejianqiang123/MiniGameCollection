@@ -31,6 +31,7 @@
   </div>
   <p class="hint">电脑：移动鼠标或 ← → 键，点击 / 空格发射<br>手机：在屏幕任意位置左右滑动控制挡板，点按发射</p>
 </div>
+<script src="../../assets/difficulty.js"></script>
 <script>
 (() => {
   const W = 560, H = 640;
@@ -38,6 +39,12 @@
   const cv = $('board'), ctx = cv.getContext('2d');
   const ROWS = 6, COLS = 10, BW = 48, BH = 20, BGAP = 6;
   const BX = (W - COLS * (BW + BGAP) + BGAP) / 2;
+  // 难度=球速基数/每关增速/挡板宽度/生命数
+  const Diff = MiniGameDiff.create('breakout', {
+    easy:   {name: '轻松', base: 3.2, perStage: 0.3, maxSpeed: 8,  paddleW: 175, lives: 6},
+    normal: {name: '标准', base: 4.2, perStage: 0.4, maxSpeed: 11, paddleW: 150, lives: 5},
+    hard:   {name: '极限', base: 5.2, perStage: 0.7, maxSpeed: 15, paddleW: 110, lives: 3},
+  });
 
   let paddle, ball, bricks, score, lives, stage, playing = false, raf, keys = {};
 
@@ -53,14 +60,17 @@
   }
 
   function resetBall() {
-    paddle = {x: W / 2 - 55, w: 110, h: 14, y: H - 40};
-    const speed = 5.2 + (stage - 1) * 0.7;
+    const c = Diff.cfg();
+    paddle = {x: W / 2 - c.paddleW / 2, w: c.paddleW, h: 14, y: H - 40};
+    // 球速封顶：避免高关卡球速过快穿透砖块/挡板（每帧位移过大导致碰撞漏检）
+    const speed = Math.min(c.maxSpeed, c.base + (stage - 1) * c.perStage);
     const ang = (-Math.PI / 2) + (Math.random() * 0.8 - 0.4);
     ball = {x: W / 2, y: H - 60, r: 8, vx: Math.cos(ang) * speed, vy: Math.sin(ang) * speed, speed, stuck: true};
   }
 
   function newGame() {
-    score = 0; lives = 3; stage = 1;
+    const c = Diff.cfg();
+    score = 0; lives = c.lives; stage = 1;
     makeBricks();
     resetBall();
     updateHud();
@@ -206,7 +216,12 @@
   cv.addEventListener('click', release);
   document.addEventListener('keydown', e => {
     keys[e.key] = true;
-    if (e.key === ' ') { e.preventDefault(); release(); }
+    if (e.key === ' ') {
+      e.preventDefault();
+      // 游戏中发射；结束/过关界面按空格等同点按钮，避免空格无法开局
+      if (playing) release();
+      else $('ov-btn').click();
+    }
   });
   document.addEventListener('keyup', e => { keys[e.key] = false; });
 
@@ -220,5 +235,6 @@
   draw();
 })();
 </script>
+<script src="../../assets/ble.js"></script>
 </body>
 </html>

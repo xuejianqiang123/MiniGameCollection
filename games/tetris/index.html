@@ -19,6 +19,7 @@
   .pad button:active { background: #33445e; }
   @media (min-width: 700px) { .pad { display: none; } }
 </style>
+<script src="../../assets/difficulty.js"></script>
 </head>
 <body>
 <div class="game-page">
@@ -67,6 +68,12 @@
     L: [[2,0],[0,1],[1,1],[2,1]]
   };
   const COLORS = {I:'#22d3ee', O:'#facc15', T:'#a78bfa', S:'#34d399', Z:'#f87171', J:'#60a5fa', L:'#fb923c'};
+  // 难度=下落间隔(起始/每级递减/下限,越小越快)
+  const Diff = MiniGameDiff.create('tetris', {
+    easy:   {name: '轻松', dropBase: 1400, dropStep: 70, dropMin: 500},
+    normal: {name: '标准', dropBase: 1000, dropStep: 90, dropMin: 260},
+    hard:   {name: '极限', dropBase: 700,  dropStep: 60, dropMin: 90},
+  });
 
   let field, cur, next, score, linesCleared, level, dropTimer, playing = false, paused = false;
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
@@ -137,7 +144,8 @@
 
   function restartDrop() {
     clearInterval(dropTimer);
-    dropTimer = setInterval(tick, Math.max(90, 700 - (level - 1) * 60));
+    const c = Diff.cfg();
+    dropTimer = setInterval(tick, Math.max(c.dropMin, c.dropBase - (level - 1) * c.dropStep));
   }
 
   function updateHud() {
@@ -241,5 +249,6 @@
   $('ov-btn').addEventListener('click', start);
 })();
 </script>
+<script src="../../assets/ble.js"></script>
 </body>
 </html>

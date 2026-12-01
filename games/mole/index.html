@@ -35,9 +35,11 @@
   }
   .hole.up .critter { transform: translateY(6%); }
   .hole.hit .critter { transform: translateY(6%) scale(0.8) rotate(18deg); filter: brightness(1.6); }
+  .hole.selected { outline: 3px solid #38bdf8; outline-offset: -3px; }
   @keyframes shake { 0%,100%{transform:translateX(0)} 25%{transform:translateX(-4px)} 75%{transform:translateX(4px)} }
   .board-wrap.shake { animation: shake 0.25s; }
 </style>
+<script src="../../assets/difficulty.js"></script>
 </head>
 <body>
 <div class="game-page">
@@ -54,7 +56,7 @@
     <div id="grid"></div>
     <div class="overlay" id="overlay">
       <h2 id="ov-title">打地鼠</h2>
-      <p id="ov-msg">30 秒内敲中尽量多的地鼠 🐹<br>敲中金鼠 ✨ 得 3 分，敲到炸弹 💣 扣 3 分！</p>
+      <p id="ov-msg">限时内敲中尽量多的地鼠 🐹<br>敲中金鼠 ✨ 得 3 分，敲到炸弹 💣 扣 3 分！<br>键盘：← → ↑ ↓ 选洞，空格 / Enter 敲打；数字 1-9 直选<br>拨片：方向选洞，把任一拨片映射为空格即可敲打</p>
       <button class="btn" id="ov-btn">开始游戏</button>
     </div>
   </div>
@@ -65,8 +67,14 @@
   const $ = id => document.getElementById(id);
   const grid = $('grid');
   const BEST_KEY = 'mole_best';
-  const HOLES = 9, DURATION = 30;
-  let score, timeLeft, playing = false, clock, spawner, holes = [];
+  const HOLES = 9;
+  // 难度=时长/地鼠停留时间/出现间隔/炸弹概率/金鼠概率
+  const Diff = MiniGameDiff.create('mole', {
+    easy:   {name: '轻松', duration: 40, stay: 1800, stayDecay: 8,  gap: 1000, gapDecay: 6,  bomb: 0.03, gold: 0.30},
+    normal: {name: '标准', duration: 40, stay: 1400, stayDecay: 14, gap: 850,  gapDecay: 10, bomb: 0.06, gold: 0.22},
+    hard:   {name: '极限', duration: 30, stay: 1100, stayDecay: 22, gap: 700,  gapDecay: 15, bomb: 0.12, gold: 0.15},
+  });
+  let score, timeLeft, playing = false, clock, spawner, holes = [], selected = 4;
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
 
   for (let i = 0; i < HOLES; i++) {
@@ -75,27 +83,50 @@
     h.innerHTML = '<div class="critter"></div>';
     h.addEventListener('pointerdown', () => whack(i));
     grid.appendChild(h);
-    holes.push({el: h, critter: h.firstChild, type: null, timer: null});
+    // gen：洞位状态代际。敲中/隐藏/再冒头都会递增，使在途定时器回调自动失效。
+    holes.push({el: h, critter: h.firstChild, type: null, timer: null, fxTimer: null, gen: 0});
+  }
+
+  // 键盘/拨片选中框：九宫格内用方向键移动，空格或 Enter 敲打当前洞
+  function paintSelected() {
+    holes.forEach((h, i) => h.el.classList.toggle('selected', i === selected));
+  }
+
+  function moveSelected(dx, dy) {
+    if (dx) {
+      const col = selected % 3;
+      if ((dx < 0 && col > 0) || (dx > 0 && col < 2)) selected += dx;
+    } else {
+      if ((dy < 0 && selected >= 3) || (dy > 0 && selected < 6)) selected += dy * 3;
+    }
+    paintSelected();
   }
 
   function spawn() {
     if (!playing) return;
+    const c = Diff.cfg();
     const free = holes.filter(h => !h.type);
     if (free.length) {
       const h = free[Math.floor(Math.random() * free.length)];
       const roll = Math.random();
-      h.type = roll < 0.12 ? 'bomb' : roll < 0.27 ? 'gold' : 'mole';
+      h.type = roll < c.bomb ? 'bomb' : roll < c.bomb + c.gold ? 'gold' : 'mole';
       h.critter.textContent = h.type === 'bomb' ? '💣' : h.type === 'gold' ? '✨🐹' : '🐹';
       h.el.classList.add('up');
-      const stay = Math.max(450, 1100 - (DURATION - timeLeft) * 22);
-      h.timer = setTimeout(() => hide(h), stay);
+      const stay = Math.max(400, c.stay - (c.duration - timeLeft) * c.stayDecay);
+      // 捕获本次冒头的代际：若中途被敲掉又重新冒头，旧回调不得影响新地鼠
+      const gen = ++h.gen;
+      h.timer = setTimeout(() => { if (h.gen === gen) hide(h); }, stay);
     }
-    const gap = Math.max(280, 700 - (DURATION - timeLeft) * 15);
+    const gap = Math.max(240, c.gap - (c.duration - timeLeft) * c.gapDecay);
     spawner = setTimeout(spawn, gap);
   }
 
   function hide(h) {
     clearTimeout(h.timer);
+    clearTimeout(h.fxTimer);
+    h.timer = null;
+    h.fxTimer = null;
+    ++h.gen;
     h.type = null;
     h.el.classList.remove('up', 'hit');
   }
@@ -104,6 +135,10 @@
     const h = holes[i];
     if (!playing || !h.type) return;
     const type = h.type;
+    // 立即作废旧 stay 回调并递增代际，避免同一洞再次冒头时被旧回调清掉
+    clearTimeout(h.timer);
+    h.timer = null;
+    const gen = ++h.gen;
     h.type = null;
     h.el.classList.add('hit');
     if (type === 'bomb') {
@@ -114,17 +149,27 @@
       score += type === 'gold' ? 3 : 1;
     }
     $('score').textContent = score;
-    setTimeout(() => { h.el.classList.remove('up', 'hit'); }, 130);
+    clearTimeout(h.fxTimer);
+    h.fxTimer = setTimeout(() => {
+      if (h.gen !== gen) return; // 期间又冒了新地鼠，不能移除它的 up 状态
+      h.el.classList.remove('up', 'hit');
+      h.fxTimer = null;
+    }, 130);
   }
 
   function start() {
+    // 清理上一局可能残留的定时器，避免快速连点导致计时器叠加
+    clearInterval(clock);
+    clearTimeout(spawner);
+    const duration = Diff.cfg().duration;
     score = 0;
-    timeLeft = DURATION;
+    timeLeft = duration;
     playing = true;
     $('score').textContent = '0';
-    $('time').textContent = DURATION + 's';
+    $('time').textContent = duration + 's';
     $('overlay').classList.add('hidden');
     holes.forEach(hide);
+    paintSelected();
     clock = setInterval(() => {
       timeLeft--;
       $('time').textContent = timeLeft + 's';
@@ -147,8 +192,21 @@
     $('overlay').classList.remove('hidden');
   }
 
+  document.addEventListener('keydown', e => {
+    if (!playing) return;
+    const k = e.key;
+    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' '].includes(k)) e.preventDefault();
+    if (k === 'ArrowLeft') moveSelected(-1, 0);
+    else if (k === 'ArrowRight') moveSelected(1, 0);
+    else if (k === 'ArrowUp') moveSelected(0, -1);
+    else if (k === 'ArrowDown') moveSelected(0, 1);
+    else if (k === ' ' || k === 'Enter') whack(selected);
+    else if (/^[1-9]$/.test(k)) { selected = +k - 1; paintSelected(); whack(selected); }
+  });
+
   $('ov-btn').addEventListener('click', start);
 })();
 </script>
+<script src="../../assets/ble.js"></script>
 </body>
 </html>

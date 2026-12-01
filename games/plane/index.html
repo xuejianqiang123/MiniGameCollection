@@ -25,26 +25,34 @@
     <canvas id="board" width="480" height="640"></canvas>
     <div class="overlay" id="overlay">
       <h2 id="ov-title">飞机大战</h2>
-      <p id="ov-msg">自动开火，移动战机躲避并击落敌机</p>
+      <p id="ov-msg">自动开火，移动战机躲避并击落敌机<br>键盘 / 拨片：方向键或 WASD 控制战机</p>
       <button class="btn" id="ov-btn">开始游戏</button>
     </div>
   </div>
-  <p class="hint">电脑：移动鼠标控制战机 · 手机：屏幕任意位置滑动<br>紫色大型敌机更耐打、分数更高</p>
+  <p class="hint">电脑：移动鼠标或方向键 / WASD 控制战机 · 手机：屏幕任意位置滑动<br>紫色大型敌机更耐打、分数更高</p>
 </div>
+<script src="../../assets/difficulty.js"></script>
 <script>
 (() => {
   const W = 480, H = 640;
   const $ = id => document.getElementById(id);
   const cv = $('board'), ctx = cv.getContext('2d');
   const BEST_KEY = 'plane_best';
+  // 难度=敌机速度/生成间隔(越大越稀)/大敌机概率/初始生命
+  const Diff = MiniGameDiff.create('plane', {
+    easy:   {name: '轻松', vy: 1.1, spawn: 82, bigRate: 0.06, lives: 6},
+    normal: {name: '标准', vy: 1.5, spawn: 62, bigRate: 0.10, lives: 5},
+    hard:   {name: '极限', vy: 2.1, spawn: 46, bigRate: 0.18, lives: 3},
+  });
   let ship, bullets, enemies, particles, stars, score, lives, tick, playing = false, raf, invincible;
+  const keys = {}; // 键盘/拨片输入：方向键与 WASD 均可移动战机
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
 
   function reset() {
     ship = {x: W / 2, y: H - 80, w: 40, h: 46};
     bullets = []; enemies = []; particles = [];
     stars = Array.from({length: 60}, () => ({x: Math.random() * W, y: Math.random() * H, s: Math.random() * 1.6 + 0.4}));
-    score = 0; lives = 3; tick = 0; invincible = 0;
+    score = 0; lives = Diff.cfg().lives; tick = 0; invincible = 0;
     updateHud();
   }
 
@@ -54,12 +62,13 @@
   }
 
   function spawnEnemy() {
-    const big = Math.random() < 0.18;
+    const c = Diff.cfg();
+    const big = Math.random() < c.bigRate;
     const r = big ? 26 : 15;
     enemies.push({
       x: r + Math.random() * (W - r * 2), y: -r * 2,
       r, hp: big ? 4 : 1, big,
-      vy: (big ? 1.2 : 2.1) + Math.min(2.2, tick / 3000),
+      vy: (big ? c.vy * 0.57 : c.vy) + Math.min(2.2, tick / 3000),
       vx: (Math.random() - 0.5) * 1.2
     });
   }
@@ -73,15 +82,28 @@
 
   function step() {
     tick++;
+    // 键盘/拨片移动，与鼠标、触摸共用同一边界约束
+    const kx = (keys.ArrowLeft ? -1 : 0) + (keys.ArrowRight ? 1 : 0);
+    const ky = (keys.ArrowUp ? -1 : 0) + (keys.ArrowDown ? 1 : 0);
+    if (kx || ky) {
+      ship.x = Math.max(20, Math.min(W - 20, ship.x + kx * 6));
+      ship.y = Math.max(H / 2, Math.min(H - 30, ship.y + ky * 6));
+    }
     // 星空背景
     for (const s of stars) { s.y += s.s; if (s.y > H) { s.y = 0; s.x = Math.random() * W; } }
     // 自动开火
     if (tick % 9 === 0) bullets.push({x: ship.x, y: ship.y - 26, vy: -9});
-    // 敌机生成，随时间加快
-    if (tick % Math.max(18, 46 - Math.floor(tick / 400)) === 0) spawnEnemy();
+    // 敌机生成，随时间加快（间隔有下限，不会无限密集）
+    const spawnGap = Math.max(14, Diff.cfg().spawn - Math.floor(tick / 400));
+    if (tick % spawnGap === 0) spawnEnemy();
 
     bullets = bullets.filter(b => (b.y += b.vy) > -12);
-    for (const e of enemies) { e.y += e.vy; e.x += e.vx; if (e.x < e.r || e.x > W - e.r) e.vx *= -1; }
+    for (const e of enemies) {
+      e.y += e.vy; e.x += e.vx;
+      // 越界时夹紧到边界并固定反弹方向，避免在边界反复翻转 vx 造成抖动
+      if (e.x < e.r) { e.x = e.r; e.vx = Math.abs(e.vx); }
+      else if (e.x > W - e.r) { e.x = W - e.r; e.vx = -Math.abs(e.vx); }
+    }
 
     // 子弹命中
     for (const b of bullets) {
@@ -219,10 +241,31 @@
   }, {passive: false});
   document.addEventListener('touchend', () => { lt = null; });
 
+  // 键盘/拨片：keydown 时只有游戏中才记录，避免在开始界面停留后误移动
+  document.addEventListener('keydown', e => {
+    const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' '].includes(k)) e.preventDefault();
+    keys[k] = playing;
+    if (k === 'a') keys.ArrowLeft = playing;
+    if (k === 'd') keys.ArrowRight = playing;
+    if (k === 'w') keys.ArrowUp = playing;
+    if (k === 's') keys.ArrowDown = playing;
+    if (k === ' ' && !playing) start();
+  });
+  document.addEventListener('keyup', e => {
+    const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    keys[k] = false;
+    if (k === 'a') keys.ArrowLeft = false;
+    if (k === 'd') keys.ArrowRight = false;
+    if (k === 'w') keys.ArrowUp = false;
+    if (k === 's') keys.ArrowDown = false;
+  });
+
   $('ov-btn').addEventListener('click', start);
   reset();
   draw();
 })();
 </script>
+<script src="../../assets/ble.js"></script>
 </body>
 </html>

@@ -25,12 +25,13 @@
     <canvas id="board" width="560" height="480"></canvas>
     <div class="overlay" id="overlay">
       <h2 id="ov-title">跳一跳</h2>
-      <p id="ov-msg">按住屏幕蓄力，松开起跳，落到下一个平台上</p>
+      <p id="ov-msg">按住屏幕蓄力，松开起跳（电脑也可长按空格）<br>拨片短按：按一下开始蓄力，再按一下起跳</p>
       <button class="btn" id="ov-btn">开始游戏</button>
     </div>
   </div>
-  <p class="hint">蓄力越久跳得越远；落在平台正中心可获得连击加分（×2、×4、×6…）<br>电脑也可以按住空格蓄力</p>
+  <p class="hint">蓄力越久跳得越远；落在平台正中心可获得连击加分（×2、×4、×6…）<br>电脑可长按空格，拨片可把一键映射为空格：按一下蓄力、再按一下起跳</p>
 </div>
+<script src="../../assets/difficulty.js"></script>
 <script>
 (() => {
   const W = 560, H = 480, GROUND = H - 110;
@@ -38,12 +39,19 @@
   const cv = $('board'), ctx = cv.getContext('2d');
   const BEST_KEY = 'jumpjump_best';
   const COLORS = ['#38bdf8', '#a78bfa', '#f472b6', '#4ade80', '#facc15', '#fb923c'];
+  // 难度=平台间距范围/平台宽度范围/擦边严格度(tol 越大越严格)/蓄力速度
+  const Diff = MiniGameDiff.create('jumpjump', {
+    easy:   {name: '轻松', gapMin: 40, gapRnd: 60,  wMin: 84, wRnd: 30, tol: 0, charge: 0.009},
+    normal: {name: '标准', gapMin: 50, gapRnd: 90,  wMin: 72, wRnd: 36, tol: 0, charge: 0.011},
+    hard:   {name: '极限', gapMin: 70, gapRnd: 130, wMin: 46, wRnd: 50, tol: 3, charge: 0.014},
+  });
   let plats, playerX, camX, power, charging, jumping, jumpAnim, score, combo, playing = false, raf, dead;
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
 
   function newPlat(prev) {
-    const gap = 70 + Math.random() * 130;
-    const w = 46 + Math.random() * 50;
+    const c = Diff.cfg();
+    const gap = c.gapMin + Math.random() * c.gapRnd;
+    const w = c.wMin + Math.random() * c.wRnd;
     return {x: prev.x + prev.w / 2 + gap + w / 2, w, color: COLORS[Math.floor(Math.random() * COLORS.length)]};
   }
 
@@ -67,7 +75,7 @@
   }
 
   function step() {
-    if (charging && power < 1) power = Math.min(1, power + 0.014);
+    if (charging && power < 1) power = Math.min(1, power + Diff.cfg().charge);
     if (jumping) {
       jumpAnim.t += 1 / jumpAnim.frames;
       const t = jumpAnim.t;
@@ -93,8 +101,9 @@
   function land() {
     const target = plats[plats.length - 1];
     const left = target.x - target.w / 2, right = target.x + target.w / 2;
+    const tol = Diff.cfg().tol; // 擦边容差：越大越严格
     if (playerX < left - 8 || playerX > right + 8) return die();
-    if (playerX < left + 3 || playerX > right - 3) return die(); // 擦边算失败
+    if (playerX < left + tol || playerX > right - tol) return die(); // 擦边算失败
     // 中心判定
     if (Math.abs(playerX - target.x) < 7) {
       combo++;
@@ -185,13 +194,21 @@
 
   cv.addEventListener('pointerdown', chargeStart);
   document.addEventListener('pointerup', chargeEnd);
+  // 空格双模式：长按松开起跳；短按（<150ms，BLE 拨片固定 60ms）松开不结束，再按一下起跳
+  let chargeDownAt = 0;
+  const TAP_MS = 150;
   document.addEventListener('keydown', e => {
     if (e.key === ' ') {
       e.preventDefault();
-      playing ? chargeStart() : start();
+      if (!playing) { start(); return; }
+      if (charging) { chargeEnd(); return; } // 第二次按下：起跳
+      chargeStart();
+      chargeDownAt = performance.now();
     }
   });
-  document.addEventListener('keyup', e => { if (e.key === ' ') chargeEnd(); });
+  document.addEventListener('keyup', e => {
+    if (e.key === ' ' && charging && performance.now() - chargeDownAt >= TAP_MS) chargeEnd();
+  });
 
   function start() {
     reset();
@@ -205,5 +222,6 @@
   draw();
 })();
 </script>
+<script src="../../assets/ble.js"></script>
 </body>
 </html>

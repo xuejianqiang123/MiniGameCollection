@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="../../assets/common.css">
 <style>
   .board-wrap { width: min(92vw, 480px); }
-  #board { width: 100%; height: auto; background: #0b1120; border: 1px solid #334155; border-radius: var(--radius); }
+  #board { width: 100%; height: auto; background: #0b1120; border: 1px solid #334155; border-radius: var(--radius); touch-action: none; }
 </style>
 </head>
 <body>
@@ -31,12 +31,19 @@
   </div>
   <p class="hint">电脑：方向键或 WASD 控制，空格暂停<br>手机：在棋盘上滑动改变方向</p>
 </div>
+<script src="../../assets/difficulty.js"></script>
 <script>
 (() => {
   const N = 24, CELL = 480 / N;
   const cv = document.getElementById('board'), ctx = cv.getContext('2d');
   const $ = id => document.getElementById(id);
   const BEST_KEY = 'snake_best';
+  // 难度=移动间隔(ms,越小越快) + 每吃一个的加速量 + 速度下限
+  const Diff = MiniGameDiff.create('snake', {
+    easy:   {name: '轻松', start: 260, step: 1, min: 150},
+    normal: {name: '标准', start: 200, step: 2, min: 95},
+    hard:   {name: '极限', start: 140, step: 3, min: 60},
+  });
 
   let snake, dir, nextDir, food, score, timer, speed, playing = false, paused = false;
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
@@ -46,7 +53,7 @@
     dir = {x: 1, y: 0};
     nextDir = dir;
     score = 0;
-    speed = 140;
+    speed = Diff.cfg().start;
     placeFood();
     updateHud();
   }
@@ -72,7 +79,8 @@
     if (head.x === food.x && head.y === food.y) {
       score += 10;
       placeFood();
-      if (speed > 60) { speed -= 3; restartTimer(); }
+      const c = Diff.cfg();
+      if (speed > c.min) { speed = Math.max(c.min, speed - c.step); restartTimer(); }
     } else {
       snake.pop();
     }
@@ -184,5 +192,6 @@
   draw();
 })();
 </script>
+<script src="../../assets/ble.js"></script>
 </body>
 </html>

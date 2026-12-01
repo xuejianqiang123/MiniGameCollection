@@ -24,6 +24,7 @@
     transition: opacity 0.12s, transform 0.12s;
   }
   .pad2.lit { opacity: 1; transform: scale(1.04); box-shadow: 0 0 26px var(--glow); }
+  .pad2.selected { outline: 3px solid #f8fafc; outline-offset: -3px; }
   .pad2:active { transform: scale(0.97); }
   #p0 { background: #ef4444; --glow: rgba(239,68,68,0.7); }
   #p1 { background: #22c55e; --glow: rgba(34,197,94,0.7); }
@@ -51,19 +52,27 @@
     </div>
     <div class="overlay" id="overlay">
       <h2 id="ov-title">记忆序列</h2>
-      <p id="ov-msg">记住闪烁顺序并复现，每轮增加一个</p>
+      <p id="ov-msg">记住闪烁顺序并复现，每轮增加一个<br>键盘 / 拨片：方向键选颜色，空格 / Enter 确认；数字 1-4 直选</p>
       <button class="btn" id="ov-btn">开始游戏</button>
     </div>
   </div>
   <p id="status">&nbsp;</p>
 </div>
+<script src="../../assets/difficulty.js"></script>
 <script>
 (() => {
   const $ = id => document.getElementById(id);
   const BEST_KEY = 'simon_best';
   const FREQ = [329.63, 261.63, 220, 164.81];
+  // 难度=闪烁时长(起始/每步递减/下限)/每轮间隔/展示前等待
+  const Diff = MiniGameDiff.create('simon', {
+    easy:   {name: '轻松', flashBase: 1100, flashStep: 6,  flashMin: 650, gap: 320, lead: 1200},
+    normal: {name: '标准', flashBase: 700,  flashStep: 12, flashMin: 360, gap: 220, lead: 850},
+    hard:   {name: '极限', flashBase: 420,  flashStep: 15, flashMin: 180, gap: 120, lead: 600},
+  });
   const pads = [0, 1, 2, 3].map(i => $('p' + i));
-  let seq, idx, accepting, playing = false, audio;
+  let seq, idx, accepting, playing = false, audio, gen = 0; // gen：每局代号，旧异步流(播放/等待)失效用
+  let selected = 0; // 键盘/拨片当前选中的颜色块
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
 
   function beep(i, dur = 0.28) {
@@ -82,20 +91,28 @@
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-  async function flash(i, dur = 380) {
+  async function flash(i, dur, myGen) {
     pads[i].classList.add('lit');
     beep(i, dur / 1000);
     await sleep(dur);
     pads[i].classList.remove('lit');
-    await sleep(120);
+    if (myGen !== gen) return false; // 本局已结束，停止后续播放
+    await sleep(Diff.cfg().gap);
+    return myGen === gen;
   }
 
   async function playback() {
     accepting = false;
     $('status').textContent = '👀 仔细看…';
-    await sleep(600);
-    const dur = Math.max(180, 420 - seq.length * 15);
-    for (const i of seq) await flash(i, dur);
+    const c = Diff.cfg();
+    const myGen = gen;
+    await sleep(c.lead);
+    if (myGen !== gen) return;
+    const dur = Math.max(c.flashMin, c.flashBase - seq.length * c.flashStep);
+    for (const i of seq) {
+      if (!(await flash(i, dur, myGen))) return;
+    }
+    if (myGen !== gen) return;
     accepting = true;
     idx = 0;
     $('status').textContent = '🖐️ 轮到你了！';
@@ -117,12 +134,15 @@
     if (idx === seq.length) {
       accepting = false;
       $('status').textContent = '✅ 正确！';
+      const myGen = gen;
       await sleep(700);
+      if (myGen !== gen || !playing) return; // 等待期间本局已结束则不进入下一轮
       nextRound();
     }
   }
 
   function fail() {
+    gen++; // 作废所有在途的异步播放/等待
     playing = false;
     accepting = false;
     const score = seq.length - 1;
@@ -137,15 +157,45 @@
   }
 
   function start() {
+    gen++; // 作废上一局残留的异步流
     seq = [];
+    idx = 0;
     playing = true;
+    pads.forEach(p => p.classList.remove('lit'));
+    paintSelected();
     $('overlay').classList.add('hidden');
     nextRound();
   }
 
   pads.forEach((p, i) => p.addEventListener('pointerdown', () => onPad(i)));
+
+  // 2×2 布局：← → 同行切换，↑ ↓ 跨行切换；空格/Enter 确认，数字 1-4 直选
+  function paintSelected() {
+    pads.forEach((p, i) => p.classList.toggle('selected', i === selected));
+  }
+  function moveSelected(dx, dy) {
+    if (dx) {
+      if ((dx < 0 && selected % 2 === 1) || (dx > 0 && selected % 2 === 0)) selected += dx;
+    } else {
+      if ((dy < 0 && selected >= 2) || (dy > 0 && selected < 2)) selected += dy * 2;
+    }
+    paintSelected();
+  }
+  document.addEventListener('keydown', e => {
+    if (!playing) return;
+    const k = e.key;
+    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' '].includes(k)) e.preventDefault();
+    if (k === 'ArrowLeft') moveSelected(-1, 0);
+    else if (k === 'ArrowRight') moveSelected(1, 0);
+    else if (k === 'ArrowUp') moveSelected(0, -1);
+    else if (k === 'ArrowDown') moveSelected(0, 1);
+    else if (k === ' ' || k === 'Enter') onPad(selected);
+    else if (/^[1-4]$/.test(k)) { selected = +k - 1; paintSelected(); onPad(selected); }
+  });
+
   $('ov-btn').addEventListener('click', start);
 })();
 </script>
+<script src="../../assets/ble.js"></script>
 </body>
 </html>

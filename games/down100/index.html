@@ -31,32 +31,52 @@
   </div>
   <p class="hint">电脑：← → 方向键 · 手机：按住屏幕左 / 右半边<br>红色尖刺平台扣血 · 蓝色传送带会带着你跑 · 掉出屏幕底部即失败</p>
 </div>
+<script src="../../assets/difficulty.js"></script>
 <script>
 (() => {
   const W = 400, H = 600, PW = 90, PH = 16, SPIKE_H = 26;
   const $ = id => document.getElementById(id);
   const cv = $('board'), ctx = cv.getContext('2d');
   const BEST_KEY = 'down100_best';
+  // 难度=初速/加速/速度上限/尖刺概率/传送带概率/生命
+  const Diff = MiniGameDiff.create('down100', {
+    easy:   {name: '轻松', speed: 0.6, accel: 0.0001, max: 1.3, spike: 0.04, belt: 0.18, hp: 9},
+    normal: {name: '标准', speed: 0.85, accel: 0.0002, max: 1.9, spike: 0.08, belt: 0.28, hp: 7},
+    hard:   {name: '极限', speed: 1.15, accel: 0.00035, max: 2.8, spike: 0.16, belt: 0.34, hp: 5},
+  });
   let player, plats, floors, hp, invincible, scrollSpeed, playing = false, raf, keys = {}, touchDir = 0, frame;
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
 
-  function newPlat(y) {
+  // 生成平台：横向位置限定在上一块的「可达范围」内，避免相邻两块横向跨太远导致必死局。
+  // 玩家横向速度 4.4px/帧，平台纵向间距约 95px、上移速度为 scrollSpeed，可算得横向可达距离。
+  function newPlat(y, prevX) {
+    const c = Diff.cfg();
     const r = Math.random();
-    const type = r < 0.16 ? 'spike' : r < 0.34 ? 'belt' : 'normal';
-    return {x: Math.random() * (W - PW), y, type, dir: Math.random() < 0.5 ? -1 : 1, id: ++floors};
+    const type = r < c.spike ? 'spike' : r < c.spike + c.belt ? 'belt' : 'normal';
+    // 下落一块平台的时间 ≈ 纵向间距 / 上移速度；留 0.62 安全系数（含起跳反应与边缘容差）
+    const gapY = 95, v = Math.max(0.5, scrollSpeed || c.speed);
+    const reach = Math.min(W - PW, (gapY / v) * 4.4 * 0.62);
+    const base = (prevX === undefined ? W / 2 - PW / 2 : prevX);
+    const x = Math.max(0, Math.min(W - PW, base + (Math.random() * 2 - 1) * reach));
+    return {x, y, type, dir: Math.random() < 0.5 ? -1 : 1, id: ++floors};
   }
 
   function reset() {
     floors = 0;
     plats = [];
-    for (let y = 160; y < H + 80; y += 95) plats.push(newPlat(y));
-    // 确保第一块可以安全站立
-    plats[0].type = 'normal';
-    plats[0].x = W / 2 - PW / 2;
+    scrollSpeed = Diff.cfg().speed;
+    let initX = W / 2 - PW / 2;
+    for (let y = 160; y < H + 80; y += 95) {
+      const p = newPlat(y, initX);
+      // 首块固定在正中，确保出生即可安全站立；后续平台以它（而非随机原值）为基准生成
+      if (!plats.length) { p.type = 'normal'; p.x = W / 2 - PW / 2; }
+      plats.push(p);
+      initX = p.x;
+    }
     player = {x: W / 2, y: 80, vy: 0, onPlat: null, landedId: 0};
-    hp = 5;
+    hp = Diff.cfg().hp;
     invincible = 0;
-    scrollSpeed = 1.15;
+    scrollSpeed = Diff.cfg().speed;
     frame = 0;
     updateHud();
   }
@@ -76,7 +96,8 @@
 
   function step() {
     frame++;
-    scrollSpeed += 0.00035;
+    const c = Diff.cfg();
+    scrollSpeed = Math.min(c.max, scrollSpeed + c.accel);
     if (invincible > 0) invincible--;
 
     const dir = (keys.ArrowLeft ? -1 : 0) + (keys.ArrowRight ? 1 : 0) + touchDir;
@@ -122,12 +143,16 @@
     // 回收 & 生成
     plats = plats.filter(p => p.y > -PH - 10);
     let bottom = Math.max(...plats.map(p => p.y));
+    // 记录当前最底一块的 x，作为新平台的生成基准，保证纵向相邻平台横向可达
+    let prevX = plats.length ? plats[plats.indexOf(plats.reduce((a, b) => b.y > a.y ? b : a))].x : W / 2 - PW / 2;
     while (bottom < H + 40) {
       bottom += 82 + Math.random() * 30;
-      plats.push(newPlat(bottom));
+      const p = newPlat(bottom, prevX);
+      plats.push(p);
+      prevX = p.x;
     }
     draw();
-    raf = requestAnimationFrame(step);
+    if (playing) raf = requestAnimationFrame(step);
   }
 
   function draw() {
@@ -230,5 +255,6 @@
   draw();
 })();
 </script>
+<script src="../../assets/ble.js"></script>
 </body>
 </html>

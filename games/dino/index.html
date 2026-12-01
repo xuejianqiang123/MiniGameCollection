@@ -8,6 +8,12 @@
 <style>
   .board-wrap { width: min(94vw, 640px); }
   #board { width: 100%; height: auto; background: #0b1120; border: 1px solid #334155; border-radius: var(--radius); }
+  .diff-picker { display: flex; align-items: center; gap: 8px; margin: 10px 0 4px; flex-wrap: wrap; justify-content: center; }
+  .diff-picker .diff-label { color: var(--muted); font-size: 0.9rem; }
+  .diff-btn { background: var(--bg2); color: var(--muted); border: 1px solid #334155; border-radius: 999px; padding: 6px 16px; font-size: 0.9rem; cursor: pointer; transition: all .15s; }
+  .diff-btn:hover { border-color: var(--accent); color: var(--text); }
+  .diff-btn.active { background: var(--accent); color: #04263a; border-color: var(--accent); font-weight: 600; }
+  .diff-picker .diff-tip { color: var(--muted); font-size: 0.78rem; width: 100%; text-align: center; }
 </style>
 </head>
 <body>
@@ -24,11 +30,18 @@
     <canvas id="board" width="640" height="240"></canvas>
     <div class="overlay" id="overlay">
       <h2 id="ov-title">恐龙跑酷</h2>
-      <p id="ov-msg">点击屏幕 / 按空格跳跃，越过仙人掌和飞鸟</p>
+      <p id="ov-msg">按 ↑ 上键起跳，越过仙人掌和飞鸟（也可点屏幕 / 空格）</p>
+      <div class="diff-picker">
+        <span class="diff-label">难度</span>
+        <button class="diff-btn" data-diff="easy">轻松</button>
+        <button class="diff-btn" data-diff="normal">标准</button>
+        <button class="diff-btn" data-diff="hard">极限</button>
+        <span class="diff-tip">也可用 ← → 切换难度，↑ 开始 / 起跳（适配拨片）</span>
+      </div>
       <button class="btn" id="ov-btn">开始游戏</button>
     </div>
   </div>
-  <p class="hint">长跑得分，速度会越来越快！飞鸟较高，不用跳也能通过</p>
+  <p class="hint">按 ↑ 上键起跳 · 看到障碍接近就跳，跳得高滞空久 · 紫色高飞鸟可直接通过</p>
 </div>
 <script>
 (() => {
@@ -36,60 +49,78 @@
   const $ = id => document.getElementById(id);
   const cv = $('board'), ctx = cv.getContext('2d');
   const BEST_KEY = 'dino_best';
+  const DIFF_KEY = 'dino_diff2';
+  // 三档难度：初速/加速/速度上限/障碍间距/仙人掌数/低空鸟概率/跳跃初速/重力。
+  // 关键：每档都有速度上限(max)，玩再久也不会无限加速到无法反应。
+  // 档位整体下移一档：轻松=原轻松速度砍半，标准=原轻松，极限=原标准。
+  // 跳跃物理按档配：速度越慢，滞空要越长，否则障碍"赖在窗口里"反而更难跳。
+  //   轻松 v1.2 用 -5.9/0.13 → 滞空91帧/起跳容差~30帧；标准/极限 v2.4~3 用 -8/0.27 → 容差26~31帧。
+  const DIFFS = {
+    easy:   {name: '轻松', speed: 1.2, accel: 0.00005, max: 1.5, gap: 320, cactusN: [1, 1], lowBird: 0.15, jumpVy: -5.9, gravity: 0.13},
+    normal: {name: '标准', speed: 2.4, accel: 0.0001, max: 3.0, gap: 320, cactusN: [1, 1], lowBird: 0.15, jumpVy: -8, gravity: 0.27},
+    hard:   {name: '极限', speed: 3.0, accel: 0.0002, max: 3.8, gap: 280, cactusN: [1, 2], lowBird: 0.30, jumpVy: -8, gravity: 0.27},
+  };
+  const DIFF_ORDER = ['easy', 'normal', 'hard'];
+  let diff = DIFFS[localStorage.getItem(DIFF_KEY)] ? localStorage.getItem(DIFF_KEY) : 'easy';
   let dino, obstacles, clouds, score, speed, playing = false, raf, frame;
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
+
+  function cfg() { return DIFFS[diff]; }
 
   function reset() {
     dino = {x: 70, y: GROUND, vy: 0, onGround: true};
     obstacles = [];
     clouds = Array.from({length: 4}, () => ({x: Math.random() * W, y: 25 + Math.random() * 60}));
-    score = 0; speed = 5.5; frame = 0;
+    score = 0; speed = cfg().speed; frame = 0;
     $('score').textContent = 0;
   }
 
   function jump() {
     if (playing && dino.onGround) {
-      dino.vy = -11.5;
+      dino.vy = cfg().jumpVy;
       dino.onGround = false;
     }
   }
 
   function spawn() {
     if (Math.random() < 0.75) {
-      // 仙人掌：1~3 株
-      const n = 1 + Math.floor(Math.random() * 3);
-      obstacles.push({type: 'cactus', x: W + 20, w: n * 16 + (n - 1) * 4, h: 34 + Math.random() * 14, n});
+      // 仙人掌：数量随难度（轻松 1~2 / 标准 1~3 / 极限 2~3）
+      const [nMin, nMax] = cfg().cactusN;
+      const n = nMin + Math.floor(Math.random() * (nMax - nMin + 1));
+      obstacles.push({type: 'cactus', x: W + 20, w: n * 12 + (n - 1) * 4, h: 26 + Math.random() * 10, n});
     } else {
-      // 飞鸟：高空（可直接通过）或低空（需要跳）
-      const low = Math.random() < 0.5;
-      obstacles.push({type: 'bird', x: W + 20, y: low ? GROUND - 22 : GROUND - 78, w: 34, h: 22});
+      // 飞鸟：低空（需起跳）的概率随难度提高
+      const low = Math.random() < cfg().lowBird;
+      obstacles.push({type: 'bird', x: W + 20, y: low ? GROUND - 22 : GROUND - 78, w: 26, h: 22});
     }
   }
 
   function step() {
     frame++;
-    speed += 0.0016;
+    speed = Math.min(cfg().max, speed + cfg().accel); // 速度封顶，杜绝无限加速
     score += 0.15;
     $('score').textContent = Math.floor(score);
 
-    dino.vy += 0.6;
+    dino.vy += cfg().gravity;
     dino.y += dino.vy;
     if (dino.y >= GROUND) { dino.y = GROUND; dino.vy = 0; dino.onGround = true; }
 
-    const minGap = Math.max(55, 110 - speed * 4);
+    // 长弧跳滞空久，间距下限必须足够大，保证落地后有时间反应下一障碍
+    const minGap = Math.max(cfg().gap * 0.85, cfg().gap - speed * 2);
     const last = obstacles[obstacles.length - 1];
-    if (!last || W - last.x > minGap + Math.random() * 160 + 90) spawn();
+    if (!last || W - last.x > minGap + Math.random() * 120 + 80) spawn();
 
     for (const o of obstacles) o.x -= speed;
     obstacles = obstacles.filter(o => o.x + o.w > -10);
     for (const c of clouds) { c.x -= speed * 0.25; if (c.x < -60) { c.x = W + 40; c.y = 25 + Math.random() * 60; } }
 
-    // 碰撞（恐龙包围盒略缩小）
-    const dBox = {x: dino.x - 16, y: dino.y - 40, w: 32, h: 40};
+    // 碰撞（双方包围盒四周留余量，避免擦边误判）
+    const padX = 5, padY = 8;
+    const dBox = {x: dino.x - 16 + padX, y: dino.y - 40 + padY, w: 32 - 2 * padX, h: 40 - padY};
     for (const o of obstacles) {
       const oBox = o.type === 'cactus'
-        ? {x: o.x, y: GROUND - o.h, w: o.w, h: o.h}
-        : {x: o.x, y: o.y - o.h, w: o.w, h: o.h};
+        ? {x: o.x + padX, y: GROUND - o.h + padY, w: o.w - 2 * padX, h: o.h - padY}
+        : {x: o.x + padX, y: o.y - o.h + padY, w: o.w - 2 * padX, h: o.h - padY};
       if (dBox.x < oBox.x + oBox.w && dBox.x + dBox.w > oBox.x &&
           dBox.y < oBox.y + oBox.h && dBox.y + dBox.h > oBox.y) return gameOver();
     }
@@ -136,22 +167,24 @@
     for (const o of obstacles) {
       if (o.type === 'cactus') {
         ctx.fillStyle = '#4ade80';
+        const step = o.w / o.n; // 每株宽度随逻辑宽度自适应，保证画面与碰撞盒一致
         for (let i = 0; i < o.n; i++) {
-          const cx = o.x + i * 20;
-          ctx.fillRect(cx + 5, GROUND - o.h, 8, o.h);
-          ctx.fillRect(cx, GROUND - o.h + 8, 5, 10);
-          ctx.fillRect(cx + 13, GROUND - o.h + 12, 5, 10);
+          const cx = o.x + i * step;
+          ctx.fillRect(cx + step * 0.3, GROUND - o.h, step * 0.45, o.h);
+          ctx.fillRect(cx, GROUND - o.h + 8, step * 0.32, 10);
+          ctx.fillRect(cx + step * 0.68, GROUND - o.h + 12, step * 0.32, 10);
         }
       } else {
         ctx.fillStyle = '#c084fc';
         const wingUp = Math.floor(frame / 8) % 2 === 0;
+        const cx = o.x + o.w / 2;
         ctx.beginPath();
-        ctx.ellipse(o.x + 17, o.y - 11, 14, 7, 0, 0, Math.PI * 2);
+        ctx.ellipse(cx, o.y - 11, o.w / 2 - 2, 7, 0, 0, Math.PI * 2);
         ctx.fill();
         ctx.beginPath();
-        ctx.moveTo(o.x + 12, o.y - 12);
-        ctx.lineTo(o.x + 20, wingUp ? o.y - 26 : o.y + 2);
-        ctx.lineTo(o.x + 24, o.y - 12);
+        ctx.moveTo(cx - 5, o.y - 12);
+        ctx.lineTo(cx + 3, wingUp ? o.y - 26 : o.y + 2);
+        ctx.lineTo(cx + 7, o.y - 12);
         ctx.closePath();
         ctx.fill();
       }
@@ -178,7 +211,27 @@
     raf = requestAnimationFrame(step);
   }
 
+  function setDiff(d) {
+    if (!DIFFS[d]) return;
+    diff = d;
+    try { localStorage.setItem(DIFF_KEY, d); } catch (e) {}
+    document.querySelectorAll('.diff-btn').forEach(b => b.classList.toggle('active', b.dataset.diff === d));
+    if (!playing) $('ov-msg').textContent = `难度：${cfg().name} · 看到障碍接近就按 ↑ 起跳（也可点屏幕 / 空格）`;
+  }
+  function cycleDiff(dir) {
+    const i = DIFF_ORDER.indexOf(diff);
+    setDiff(DIFF_ORDER[Math.max(0, Math.min(DIFF_ORDER.length - 1, i + dir))]);
+  }
+
+  document.querySelectorAll('.diff-btn').forEach(b => b.addEventListener('click', () => setDiff(b.dataset.diff)));
+  setDiff(diff);
+
   document.addEventListener('keydown', e => {
+    if (!playing && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      e.preventDefault();
+      cycleDiff(e.key === 'ArrowLeft' ? -1 : 1);
+      return;
+    }
     if (e.key === ' ' || e.key === 'ArrowUp') {
       e.preventDefault();
       playing ? jump() : start();
@@ -194,5 +247,6 @@
   draw();
 })();
 </script>
+<script src="../../assets/ble.js"></script>
 </body>
 </html>
