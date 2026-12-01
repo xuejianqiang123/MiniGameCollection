@@ -65,8 +65,29 @@
     try { localStorage.setItem(key, JSON.stringify({v: STORE_VERSION, d: d})); } catch (e) {}
   }
 
+  // 机制档位：声明性功能开关，只描述「提示/信息强度」，不触碰速度/判定数值。
+  // 游戏可选择读取 Diff.cfg().features，未读取时行为与改动前完全一致。
+  var FEATURES_BY_DIFF = {
+    easy:   { hint: 'full',   preview: 3, gentleWindow: true,  rhythm: true },
+    normal: { hint: 'normal', preview: 2, gentleWindow: false, rhythm: true },
+    hard:   { hint: 'off',    preview: 1, gentleWindow: false, rhythm: false }
+  };
+  function withFeatures(p, key) {
+    if (!p) return p;
+    var base = FEATURES_BY_DIFF[key] || FEATURES_BY_DIFF.normal;
+    var f = {};
+    for (var k in base) f[k] = base[k];
+    if (p.features) for (var k2 in p.features) f[k2] = p.features[k2]; // 预设可覆盖
+    var out = {};
+    for (var k3 in p) out[k3] = p[k3];
+    out.features = f; // 不修改原预设对象
+    return out;
+  }
+
   function create(gameKey, presets, opts) {
     opts = opts || {};
+    // 为每档注入 features（纯增量，不改动既有数值字段）
+    for (var pk in presets) presets[pk] = withFeatures(presets[pk], pk);
     var order = ['easy', 'normal', 'hard'].filter(function (k) { return !!presets[k]; });
     if (!order.length) order = Object.keys(presets);
     var storageKey = 'mgdiff2.' + gameKey;
@@ -117,15 +138,29 @@
     }
 
     // ←→ 切换：仅当 overlay 可见（未开始游戏）时用 capture 抢先处理，避免干扰游戏操作
+    // 去抖：切难度后立刻开局时，同一方向键的按下可能跨越 overlay 隐藏边界；
+    // 记录切档时按住的方向键，必须先收到它的 keyup 才允许游戏消费，避免"开局瞬间误移动"。
+    var switchingKeys = {};
     document.addEventListener('keydown', function (e) {
       var overlay = document.getElementById('overlay');
-      if (!overlay || overlay.classList.contains('hidden')) return;
-      var ovMsg = document.getElementById('ov-msg');
+      if (!overlay || overlay.classList.contains('hidden')) {
+        // 刚开局：吞掉仍按住的切档方向键（keyup 到达后才解除）
+        if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && switchingKeys[e.key]) {
+          e.preventDefault(); e.stopImmediatePropagation();
+        }
+        return;
+      }
       // 暂停界面（标题为"已暂停"）不切换难度，避免误触
       var ovTitle = document.getElementById('ov-title');
       if (ovTitle && ovTitle.textContent.indexOf('暂停') >= 0) return;
-      if (e.key === 'ArrowLeft') { e.preventDefault(); cycle(-1); }
-      else if (e.key === 'ArrowRight') { e.preventDefault(); cycle(1); }
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault(); e.stopImmediatePropagation();
+        switchingKeys[e.key] = true;
+        cycle(e.key === 'ArrowLeft' ? -1 : 1);
+      }
+    }, true);
+    document.addEventListener('keyup', function (e) {
+      if (switchingKeys[e.key]) delete switchingKeys[e.key];
     }, true);
 
     paint();

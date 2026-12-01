@@ -39,6 +39,15 @@
  * ===================================================================== */
 'use strict';
 
+/* ---------- 宿主 / iframe 从属模式 ----------
+ * 游戏大厅把游戏页嵌在 #mgble-game-frame 里，BLE 连接始终由顶层大厅持有，
+ * 避免「返回大厅」整页导航导致 GATT 连接随文档销毁而断开（Web Bluetooth 平台限制）。
+ * 顶层：dispatch / fireKey 把事件与合成按键转发给 iframe；
+ * iframe：检测到 frameElement → 不注入侧栏、不自行连接，只接收顶层消息并重放事件。
+ * 直接单独打开游戏页时 frameElement 为空，走原有完整模式。 */
+const IN_FRAME = !!(typeof window !== 'undefined' && window.frameElement);
+let slaveState = { connected: false, name: '', musicInfo: {} };
+
 /* ---------- 密钥（运行时注入）与常量 ---------- */
 const KEY_STORE = 'mgble.secret.v1';
 const KEY_PASSWORD = 'liberlive';  // 固定口令（源码公开，仅作密文派生盐，不提供保密性）
@@ -337,7 +346,21 @@ const fretLearn = { counts: null, frames: 0, baseline: null };
 const fretPrev = new Uint8Array(36);
 const fretLast = new Float64Array(36);
 
+// iframe 内嵌时顶层路径恒为 '/'，改由宿主在切游戏时设置 activeGame 覆盖；
+// 直接单独打开游戏页时仍从 location.pathname 识别，行为不变。
+let activeGame = '';
+function setActiveGame(g) {
+  activeGame = g || '';
+  if (activeGame) { ensurePickPreset(); ensureFretPreset(); }
+  resetPickState();
+  resetFretState();
+  // 让侧栏下拉/状态立即反映新游戏的映射
+  try { if (typeof renderMapList === 'function') renderMapList(); } catch (e) {}
+  const sel = typeof document !== 'undefined' && document.getElementById('pickPreset');
+  if (sel) sel.value = activeGame;
+}
 function fretGameKey() {
+  if (activeGame) return activeGame;
   const m = /\/games\/([^/]+)\//.exec(location.pathname || '');
   return m ? m[1] : '';
 }
@@ -587,10 +610,20 @@ function bytesToHex(input, max) {
 function nowStr() {
   return new Date().toLocaleTimeString('zh-CN', { hour12: false });
 }
+// 顶层 → iframe：把 BLE 事件与连接状态同步给内嵌游戏页（游戏监听的是自己的 window）
+function relayToFrame(kind, payload) {
+  if (IN_FRAME || typeof document === 'undefined') return;
+  const frame = document.getElementById('mgble-game-frame');
+  const w = frame && frame.contentWindow;
+  if (!w || typeof w.postMessage !== 'function') return;
+  try { w.postMessage({ __mgbleRelay: 1, kind, payload }, '*'); } catch (e) { /* 忽略 */ }
+}
 function dispatch(name, detail) {
+  if (IN_FRAME) return; // 从属模式不自行产生事件，只重放宿主转发的
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
     window.dispatchEvent(new CustomEvent(name, { detail }));
   }
+  relayToFrame('event', { name, detail });
 }
 
 /* =====================================================================
@@ -1001,8 +1034,19 @@ function ruleTagMatches(ruleTag, tag) {
   return ruleTag === '*' ? String(tag).indexOf('noti_') === 0 : ruleTag === tag;
 }
 
-// 派发一次短按（keydown + 延迟 keyup），兼容监听 keyup 的游戏
-function fireKey(key) {
+// 派发一次按键（keydown + 延迟 keyup），按压时长按游戏机制选择：
+//   持续状态机（下100层 keys[]）需 220ms 才能跨过采样帧；
+//   蓄力类（跳一跳 TAP_MS=150）需 ≥160ms 才被判为长按、松开即起跳；
+//   其余短按触发类保持 60ms。iframe 从属层只透传 type，不再二次补 keyup。
+function keyHoldMs(key) {
+  const g = fretGameKey();
+  if (g === 'down100') return 220;
+  if (g === 'jumpjump' && key === ' ') return 170;
+  if (g === 'breakout' && key === 'ArrowUp') return 90; // 发射键略长，防漏
+  return 60;
+}
+function fireKey(key, holdMs) {
+  const ms = holdMs == null ? keyHoldMs(key) : holdMs;
   const fire = (type) => {
     try {
       const e = new KeyboardEvent(type, { key, bubbles: true, cancelable: true });
@@ -1012,9 +1056,10 @@ function fireKey(key) {
       Object.defineProperty(e, 'key', { value: key });
       document.dispatchEvent(e);
     }
+    relayToFrame('key', { type, key }); // 游戏在 iframe 内监听自己的 document
   };
   fire('keydown');
-  setTimeout(() => fire('keyup'), 60);
+  setTimeout(() => fire('keyup'), ms);
 }
 
 // 通知到达时匹配所有规则；同一规则 120ms 内不重复触发，避免高频通知刷屏
@@ -1786,8 +1831,8 @@ function bindUI() {
 
 // 对外 API：被动接收通知，游戏可订阅 window 事件（ble-notice / ble-connection-state）
 window.MiniGameBLE = {
-  get connected() { return bleConnected; },
-  get deviceName() { return bleDeviceName; },
+  get connected() { return IN_FRAME ? slaveState.connected : bleConnected; },
+  get deviceName() { return IN_FRAME ? slaveState.name : bleDeviceName; },
   get keyRules() { return keyRules.slice(); },
   reloadKeyMap: () => { loadKeyMap(); renderMapList(); },
   get pickEnabled() { return pickCfg.on; },
@@ -1800,16 +1845,90 @@ window.MiniGameBLE = {
     return { game: fretGameKey(), baseline: fretLearn.baseline, polarity: fretCfg.polarity, rules: Object.assign({}, fretRules()) };
   },
   fretPreset: () => { const b = document.getElementById('fretPreset'); if (b) b.click(); },
-  get musicInfo() { return Object.assign({}, lastMusicInfo); },
-  toggle: () => { const t = document.getElementById('mgble-toggle'); if (t) t.click(); },
+  get musicInfo() { return Object.assign({}, IN_FRAME ? slaveState.musicInfo : lastMusicInfo); },
+  toggle: () => {
+    if (IN_FRAME) { try { window.parent.postMessage({ __mgbleRelay: 1, kind: 'toggle' }, '*'); } catch (e) {} return; }
+    const t = document.getElementById('mgble-toggle'); if (t) t.click();
+  },
 };
+
+// ---------- iframe 从属模式：接收顶层转发的事件/按键/状态 ----------
+function installSlave() {
+  window.addEventListener('message', (e) => {
+    const d = e.data;
+    if (!d || d.__mgbleRelay !== 1) return;
+    if (d.kind === 'state') {
+      const p = d.payload || {};
+      slaveState.connected = !!p.connected;
+      slaveState.name = p.name || '';
+      slaveState.musicInfo = p.musicInfo || {};
+      return;
+    }
+    if (d.kind === 'event') {
+      const p = d.payload || {};
+      if (p.name === 'ble-connection-state' && p.detail) {
+        slaveState.connected = !!p.detail.connected;
+        slaveState.name = p.detail.name || '';
+      }
+      if (p.name === 'ble-music-info' && p.detail) slaveState.musicInfo = Object.assign({}, p.detail);
+      if (typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+        window.dispatchEvent(new CustomEvent(p.name, { detail: p.detail }));
+      }
+      return;
+    }
+    if (d.kind === 'key') {
+      const p = d.payload || {};
+      const fire = (type) => {
+        try {
+          const ev = new KeyboardEvent(type, { key: p.key, bubbles: true, cancelable: true });
+          document.dispatchEvent(ev);
+        } catch (err) {
+          const ev = new Event(type, { bubbles: true, cancelable: true });
+          Object.defineProperty(ev, 'key', { value: p.key });
+          document.dispatchEvent(ev);
+        }
+      };
+      // 顶层 fireKey 已是按压时长的唯一权威（keydown + 定时 keyup），
+      // 这里只按 payload 的 type 原样派发，绝不再二次补发 keyup，否则按压时长翻倍。
+      fire(p.type === 'keyup' ? 'keyup' : 'keydown');
+    }
+  });
+  // 拦截游戏页「返回大厅」：在 iframe 内不能改顶层 DOM，改为通知宿主关闭内嵌层
+  document.addEventListener('click', (e) => {
+    const link = e.target && e.target.closest && e.target.closest('.back-link');
+    if (!link) return;
+    e.preventDefault();
+    try { window.parent.postMessage({ __mgbleNav: 1, action: 'back' }, '*'); } catch (err) {}
+  }, true);
+  // iframe 就绪后主动向宿主报到，宿主随即下发当前连接状态
+  try { window.parent.postMessage({ __mgbleRelay: 1, kind: 'ready' }, '*'); } catch (e) {}
+}
+
+// 顶层：iframe 子页报到后下发当前状态；响应从属页 toggle 请求
+function installHostRelay() {
+  window.addEventListener('message', (e) => {
+    const d = e.data;
+    if (!d || d.__mgbleRelay !== 1) return;
+    const frame = typeof document !== 'undefined' && document.getElementById('mgble-game-frame');
+    // game-change 由顶层导航脚本自己发出（source 是顶层 window），其余消息来自 iframe
+    if (d.kind !== 'game-change' && (!frame || e.source !== frame.contentWindow)) return;
+    if (d.kind === 'ready' || d.kind === 'state-request') {
+      relayToFrame('state', { connected: bleConnected, name: bleDeviceName, musicInfo: Object.assign({}, lastMusicInfo) });
+    } else if (d.kind === 'game-change') {
+      setActiveGame(d.game || '');
+      relayToFrame('state', { connected: bleConnected, name: bleDeviceName, musicInfo: Object.assign({}, lastMusicInfo) });
+    } else if (d.kind === 'toggle') {
+      const t = document.getElementById('mgble-toggle'); if (t) t.click();
+    }
+  });
+}
 
 // 自动注入（脚本置于 </body> 前，body 已就绪；兜底走 DOMContentLoaded）
 if (typeof document !== 'undefined') {
-  if (document.body) {
-    injectSidebar();
-    bindUI();
-  } else {
-    document.addEventListener('DOMContentLoaded', () => { injectSidebar(); bindUI(); });
-  }
+  const boot = () => {
+    if (IN_FRAME) installSlave();
+    else { injectSidebar(); bindUI(); installHostRelay(); }
+  };
+  if (document.body) boot();
+  else document.addEventListener('DOMContentLoaded', boot);
 }

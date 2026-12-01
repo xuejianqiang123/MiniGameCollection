@@ -76,7 +76,7 @@
       {id:'sedative',     name:'镇静剂',   color:'#a78bfa', ms:3000, desc:'不出炸弹，已出炸弹敲打不扣分'}
     ],
     simon: [
-      {id:'replay', name:'重播',     color:'#38bdf8', ms:15000, desc:'按 ↑ 重播当前完整序列，不增加长度'},
+      {id:'replay', name:'重播',     color:'#38bdf8', ms:15000, desc:'按 R 重播当前完整序列，不增加长度'},
       {id:'group',  name:'分组标记', color:'#fbbf24', ms:6000,  desc:'播放时按 2-3 个一组加分隔提示'},
       {id:'slow',   name:'慢放',     color:'#a78bfa', ms:10000, desc:'下一次播放以 0.6 倍速进行'}
     ]

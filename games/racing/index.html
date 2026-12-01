@@ -1,6 +1,19 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
+<script data-mgble-top-redirect>
+// 顶层直接打开游戏页时归位到首页 iframe 承载，避免整页导航断开 BLE；iframe 内不触发
+(function(){try{
+  if (window.frameElement) return;
+  var path = location.pathname;
+  var m = path.match(/\/games\/([^/]+)\//);
+  var key = m ? m[1] : null;
+  if (!key) return;
+  var base = path.split('/games/')[0];
+  var home = location.origin + (base || '') + '/?game=' + encodeURIComponent(key);
+  if (location.href !== home) location.replace(home);
+}catch(e){}})();
+</script>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
 <title>公路飞车</title>
@@ -32,6 +45,7 @@
   <p class="hint">电脑：← → 方向键变道 · 手机：点按屏幕左 / 右半边<br>道具：氮气推进 / 钉刺布雷 / 车道雷达，右侧面板查看说明</p>
 </div>
 <script src="../../assets/difficulty.js"></script>
+<script src="../../assets/rhythm.js"></script>
 <script src="../../assets/fx.js"></script>
 <script src="../../assets/items.js"></script>
 <script>
@@ -254,6 +268,7 @@
   }
 
   document.addEventListener('keydown', e => {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') e.preventDefault(); // 防止 iframe 内滚动页面
     if (e.key === 'ArrowLeft') steer(-1);
     else if (e.key === 'ArrowRight') steer(1);
     else if (e.key === ' ') { e.preventDefault(); FX.ensureAudio(); if (!playing) start(); }
@@ -269,6 +284,8 @@
   draw();
 })();
 </script>
+<script src="../../assets/progress.js?v=2"></script>
+<script src="../../assets/skins.js"></script>
 <script src="../../assets/ble.js"></script>
 </body>
 </html>

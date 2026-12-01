@@ -64,11 +64,29 @@
       var stat = el('span', 'z-stat', '发声 0 · 0s'); stat.id = 'zenStat';
       bar.appendChild(dot); bar.appendChild(title);
 
+      // 外观解锁：只禁用未解锁的音色/音阶，不改发声逻辑、不打断演奏、不计分
+      var S = global.MiniGameSkins;
+      function zenAllowed(type, key) { return !S || S.isZenUnlocked(type, key); }
+      function gateLabel(type, key) {
+        if (!S) return '';
+        var g = S.zenUnlock[type] || {}, need = g[key];
+        return (need && global.MiniGameProgress && global.MiniGameProgress.level < need) ? '（Lv' + need + '）' : '';
+      }
+      function ensureUnlocked(sel, type) {
+        if (!zenAllowed(type, sel.value)) {
+          for (var k in (type === 'timbre' ? Zen.timbres : Zen.scales)) {
+            if (zenAllowed(type, k)) { sel.value = k; if (type === 'timbre') Zen.setTimbre(k); else Zen.setScale(k); break; }
+          }
+        }
+      }
+
       var tl = el('label', null, '音色');
       var ts = el('select'); ts.id = 'zenTimbre';
       Object.keys(Zen.timbres).forEach(function (k) {
-        var o = el('option', null, Zen.timbres[k].name); o.value = k; ts.appendChild(o);
+        var o = el('option', null, Zen.timbres[k].name + gateLabel('timbre', k));
+        o.value = k; o.disabled = !zenAllowed('timbre', k); ts.appendChild(o);
       });
+      ensureUnlocked(ts, 'timbre');
       ts.value = Zen.state.timbre; st.timbre = ts.value;
       ts.addEventListener('change', function () { Zen.setTimbre(ts.value); st.timbre = ts.value; });
       tl.appendChild(ts); bar.appendChild(tl);
@@ -76,8 +94,10 @@
       var sl = el('label', null, '音阶');
       var ss = el('select'); ss.id = 'zenScale';
       Object.keys(Zen.scales).forEach(function (k) {
-        var o = el('option', null, Zen.scales[k].name); o.value = k; ss.appendChild(o);
+        var o = el('option', null, Zen.scales[k].name + gateLabel('scale', k));
+        o.value = k; o.disabled = !zenAllowed('scale', k); ss.appendChild(o);
       });
+      ensureUnlocked(ss, 'scale');
       ss.value = Zen.state.scale; st.scale = ss.value;
       ss.addEventListener('change', function () { Zen.setScale(ss.value); st.scale = ss.value; });
       sl.appendChild(ss); bar.appendChild(sl);
@@ -93,6 +113,17 @@
       var msg = el('div', 'zen-msg', '点下方「开始演奏」唤醒声音，再用指弹板 / 拨片 / 键盘自由弹');
       msg.id = 'zenMsg'; root.appendChild(msg);
 
+      // 无压力成长：陪伴天数 / 下一解锁进度 / 最近音符回听（只记录正向，不判定对错）
+      var grow = el('div', 'zen-grow'); grow.id = 'zenGrow';
+      grow.style.cssText = 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:center;' +
+        'margin:6px 0;color:#94a3b8;font-size:.78rem';
+      var growInfo = el('span', 'z-grow-info', '🌱 陪伴 1 天'); growInfo.id = 'zenGrowInfo';
+      var replayBtn = el('button', 'z-replay', '↺ 回听最近旋律'); replayBtn.id = 'zenReplay';
+      replayBtn.style.cssText = 'background:#1e293b;color:#cbd5e1;border:1px solid #334155;border-radius:999px;' +
+        'padding:4px 10px;cursor:pointer;font-size:.76rem';
+      replayBtn.addEventListener('click', replayRecent);
+      grow.appendChild(growInfo); grow.appendChild(replayBtn); root.appendChild(grow);
+
       var stage = el('div', 'zen-stage'); stage.id = 'zenStage'; root.appendChild(stage);
       var tip = el('div', 'zen-tip', opts.tip || '没有对错、没有失败、没有倒计时。想停就停，音乐永远继续。');
       root.appendChild(tip);
@@ -107,12 +138,44 @@
       clearTimeout(hintTimer);
       if (ms) hintTimer = setTimeout(function () { dom.msg.textContent = '自由弹奏中…'; }, ms);
     }
+    // 最近音符缓存：只用于回听，不做对错判定、不参与任何计分
+    var recent = [], replayTimer = null;
+    function replayRecent() {
+      if (replayTimer || !recent.length) return;
+      setHint('↺ 回听中…（不影响你继续弹奏）', 1200);
+      var i = 0;
+      replayTimer = setInterval(function () {
+        if (i >= recent.length) { clearInterval(replayTimer); replayTimer = null; return; }
+        var m = recent[i++];
+        try { Zen.note(m, { timbre: Zen.state.timbre, ms: 260 }); } catch (e) {}
+      }, 200);
+    }
+    function updateGrowth() {
+      var P = global.MiniGameProgress, info = doc.getElementById('zenGrowInfo');
+      if (!info) return;
+      var lv = P && P.level ? P.level : 1;
+      var totalMs = P && P.state ? (P.state.zenMs || 0) : 0;
+      var days = Math.max(1, Math.ceil(totalMs / 60000)); // 每累计 1 分钟记 1 个「陪伴日」，不惩罚断签
+      var S = global.MiniGameSkins;
+      var nextNeed = 0, nextName = '';
+      if (S) {
+        var gates = [], u = S.zenUnlock || {};
+        for (var k in (u.timbre || {})) gates.push([u.timbre[k], k]);
+        for (var k2 in (u.scale || {})) gates.push([u.scale[k2], k2]);
+        gates.sort(function (a, b) { return a[0] - b[0]; });
+        for (var i = 0; i < gates.length; i++) if (gates[i][0] > lv) { nextNeed = gates[i][0]; nextName = gates[i][1]; break; }
+      }
+      info.textContent = '🌱 陪伴 ' + days + ' 天 · Lv' + lv +
+        (nextNeed ? ' · 再升 ' + (nextNeed - lv) + ' 级解锁 ' + nextName : ' · 全部音色已解锁');
+    }
     function noteDone(midi, isChord) {
       notes++;
       if (isChord) chords++;
+      recent.push(midi); if (recent.length > 200) recent.shift();
       var s = Math.round((Date.now() - startAt) / 1000);
       dom.stat.textContent = '发声 ' + notes + ' · ' + s + 's' + (chords ? ' · 和弦 ' + chords : '');
       setHint('♪ ' + Zen.midiName(midi) + (isChord ? ' · 和弦' : ''), 900);
+      if (notes % 8 === 0) updateGrowth();
     }
     function updateBle() {
       var B = global.MiniGameBLE;
@@ -132,15 +195,16 @@
       }
     }
     var bleTimer = setInterval(updateBle, 1000);
-    updateBle();
+    updateBle(); updateGrowth();
 
     return {
       dom: dom,
       stage: dom.stage,
       noteDone: noteDone,
       setHint: setHint,
-      stats: function () { return { notes: notes, chords: chords, seconds: Math.round((Date.now() - startAt) / 1000) }; },
-      destroy: function () { clearInterval(bleTimer); clearTimeout(hintTimer); }
+      replay: replayRecent,
+      stats: function () { return { notes: notes, chords: chords, seconds: Math.round((Date.now() - startAt) / 1000), recent: recent.length }; },
+      destroy: function () { clearInterval(bleTimer); clearTimeout(hintTimer); clearInterval(replayTimer); }
     };
   }
   global.MiniGameZenUI = { create: create };

@@ -1,6 +1,19 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
+<script data-mgble-top-redirect>
+// 顶层直接打开游戏页时归位到首页 iframe 承载，避免整页导航断开 BLE；iframe 内不触发
+(function(){try{
+  if (window.frameElement) return;
+  var path = location.pathname;
+  var m = path.match(/\/games\/([^/]+)\//);
+  var key = m ? m[1] : null;
+  if (!key) return;
+  var base = path.split('/games/')[0];
+  var home = location.origin + (base || '') + '/?game=' + encodeURIComponent(key);
+  if (location.href !== home) location.replace(home);
+}catch(e){}})();
+</script>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
 <title>跳一跳</title>
@@ -32,6 +45,7 @@
   <p class="hint">蓄力越久跳得越远；落在平台正中心可获得连击加分（×2、×4、×6…）<br>电脑可长按空格，拨片可把一键映射为空格：按一下蓄力、再按一下起跳<br>道具：测量尺 / 重心训练 / 弹簧底座，右侧面板查看说明</p>
 </div>
 <script src="../../assets/difficulty.js"></script>
+<script src="../../assets/rhythm.js"></script>
 <script src="../../assets/fx.js"></script>
 <script src="../../assets/items.js"></script>
 <script>
@@ -241,6 +255,7 @@
   let chargeDownAt = 0;
   const TAP_MS = 150;
   document.addEventListener('keydown', e => {
+    if (e.repeat) return; // 过滤系统自动重复：长按时的重复 keydown 不能被当成第二次按下
     if (e.key === ' ') {
       e.preventDefault();
       FX.ensureAudio();
@@ -266,6 +281,8 @@
   draw();
 })();
 </script>
+<script src="../../assets/progress.js?v=2"></script>
+<script src="../../assets/skins.js"></script>
 <script src="../../assets/ble.js"></script>
 </body>
 </html>

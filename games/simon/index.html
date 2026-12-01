@@ -1,6 +1,19 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
+<script data-mgble-top-redirect>
+// 顶层直接打开游戏页时归位到首页 iframe 承载，避免整页导航断开 BLE；iframe 内不触发
+(function(){try{
+  if (window.frameElement) return;
+  var path = location.pathname;
+  var m = path.match(/\/games\/([^/]+)\//);
+  var key = m ? m[1] : null;
+  if (!key) return;
+  var base = path.split('/games/')[0];
+  var home = location.origin + (base || '') + '/?game=' + encodeURIComponent(key);
+  if (location.href !== home) location.replace(home);
+}catch(e){}})();
+</script>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
 <title>记忆序列</title>
@@ -57,9 +70,10 @@
     </div>
   </div>
   <p id="status">&nbsp;</p>
-  <p class="hint">道具：重播 / 分组标记 / 慢放，按里程碑自动授予；游戏中按 ↑ 重播，右侧面板查看说明</p>
+  <p class="hint">道具：重播 / 分组标记 / 慢放，按里程碑自动授予；游戏中按 R 重播（或 ↑+Shift），右侧面板查看说明</p>
 </div>
 <script src="../../assets/difficulty.js"></script>
+<script src="../../assets/rhythm.js"></script>
 <script src="../../assets/fx.js"></script>
 <script src="../../assets/items.js"></script>
 <script>
@@ -211,14 +225,14 @@
     if (!playing) return;
     const k = e.key;
     if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' '].includes(k)) e.preventDefault();
+    // 重播道具优先判定：用 R 键或 ↑+Shift，避免与方向上移选择冲突（原 ↑ 分支被前置吞掉成死代码）
+    if (k === 'r' || k === 'R' || (k === 'ArrowUp' && e.shiftKey)) {
+      if (Items.take('replay')) { $('status').textContent = '🔁 重播中…'; playback(); return; }
+    }
     if (k === 'ArrowLeft') moveSelected(-1, 0);
     else if (k === 'ArrowRight') moveSelected(1, 0);
     else if (k === 'ArrowUp') moveSelected(0, -1);
     else if (k === 'ArrowDown') moveSelected(0, 1);
-    else if (k === 'ArrowUp' && Items.take('replay')) { // 重播：不增加序列长度
-      $('status').textContent = '🔁 重播中…';
-      playback();
-    }
     else if (k === ' ' || k === 'Enter') onPad(selected);
     else if (/^[1-4]$/.test(k)) { selected = +k - 1; paintSelected(); onPad(selected); }
   });
@@ -226,6 +240,8 @@
   $('ov-btn').addEventListener('click', () => { FX.ensureAudio(); start(); });
 })();
 </script>
+<script src="../../assets/progress.js?v=2"></script>
+<script src="../../assets/skins.js"></script>
 <script src="../../assets/ble.js"></script>
 </body>
 </html>

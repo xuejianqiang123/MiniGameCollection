@@ -49,9 +49,17 @@
   .card p { color: var(--muted); font-size: 0.82rem; line-height: 1.5; }
   footer { text-align: center; margin-top: 48px; color: var(--muted); font-size: 0.85rem; }
   footer a { color: var(--accent); text-decoration: none; }
+  /* 游戏内嵌层：BLE 连接常驻顶层首页，切游戏/返回大厅都不卸载顶层文档 */
+  #game-view { position: fixed; inset: 0; z-index: 150; background: #0b1120; display: none; }
+  #game-view.on { display: block; }
+  #game-view iframe { width: 100%; height: 100%; border: 0; display: block; background: #0b1120; }
+  body.mgble-on #game-view { left: 52px; }
+  body.mgble-on.mgble-expanded #game-view { left: 380px; }
+  @media (max-width: 860px) { body.mgble-on #game-view, body.mgble-on.mgble-expanded #game-view { left: 0; } }
 </style>
 </head>
 <body>
+<div id="game-view"><iframe id="mgble-game-frame" title="游戏"></iframe></div>
 <div class="hall">
   <div class="hall-header">
     <h1>🎮 H5 小游戏合集</h1>
@@ -125,6 +133,92 @@
   </div>
   <footer>纯前端实现 · 无需安装 · <a href="https://pages.github.com/" target="_blank" rel="noopener">GitHub Pages</a> 托管</footer>
 </div>
+<script>
+/* 大厅导航：游戏在 iframe 内打开，顶层文档不卸载 → BLE 连接常驻不断开 */
+(function () {
+  const view = document.getElementById('game-view');
+  const frame = document.getElementById('mgble-game-frame');
+  const gameKeyOf = (href) => {
+    const m = (href || '').match(/(?:^|\/)games\/([^/]+)\//); // 兼容相对路径 games/x/ 与绝对路径 /games/x/
+    return m ? m[1] : '';
+  };
+  function tellBleGame(href) {
+    window.postMessage({ __mgbleRelay: 1, kind: 'game-change', game: gameKeyOf(href) }, '*');
+  }
+  function focusFrame() {
+    try {
+      const w = frame.contentWindow;
+      if (w && w.focus) w.focus();
+      const d = frame.contentDocument;
+      const canvas = d && d.querySelector('canvas');
+      if (canvas) { if (canvas.tabIndex < 0) canvas.tabIndex = 0; canvas.focus(); }
+    } catch (e) { /* 跨域或尚未就绪时忽略 */ }
+  }
+  function openGame(href) {
+    frame.src = href;
+    view.classList.add('on');
+    tellBleGame(href);
+    frame.addEventListener('load', focusFrame, { once: true });
+    history.pushState({ mgbleGame: href }, '', href);
+  }
+  function closeGame(push) {
+    if (!view.classList.contains('on')) return;
+    view.classList.remove('on');
+    frame.src = 'about:blank';
+    tellBleGame('');
+    if (window.MiniGameProgress && window.MiniGameProgress.refresh) window.MiniGameProgress.refresh();
+    // 回到项目首页路径：显式拼出 origin+base+'/'，清掉 ?game= 与 /games/xxx/
+    if (push !== false) {
+      const base = location.pathname.split('/games/')[0] || '';
+      history.pushState({ mgbleGame: null }, '', location.origin + base + '/');
+    }
+  }
+  document.querySelectorAll('.card').forEach((card) => {
+    card.addEventListener('click', (e) => {
+      e.preventDefault();
+      openGame(card.getAttribute('href'));
+    });
+  });
+  window.addEventListener('popstate', (e) => {
+    const href = e.state && e.state.mgbleGame;
+    if (href) { frame.src = href; view.classList.add('on'); tellBleGame(href); frame.addEventListener('load', focusFrame, { once: true }); }
+    else closeGame(false);
+  });
+  // 键盘兜底：焦点误留在顶层时，把游戏控制键转发进 iframe（排除输入框/按钮）
+  const GAME_KEYS = /^(ArrowUp|ArrowDown|ArrowLeft|ArrowRight| |Enter|d|f|j|k|w|a|s|1|2|3|4|5|6|7|8|9)$/i;
+  const inField = (t) => !!(t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable));
+  ['keydown', 'keyup'].forEach((type) => {
+    document.addEventListener(type, (e) => {
+      if (!view.classList.contains('on')) return;
+      if (e.target !== document.body && e.target !== document.documentElement) return;
+      if (inField(e.target) || !GAME_KEYS.test(e.key)) return;
+      e.preventDefault();
+      try {
+        frame.contentWindow.postMessage({ __mgbleRelay: 1, kind: 'key', payload: { type, key: e.key } }, '*');
+      } catch (err) { /* 忽略 */ }
+    });
+  });
+  // 游戏页内的「返回大厅」通过消息通知顶层（游戏页自身不直接改顶层 DOM）
+  window.addEventListener('message', (ev) => {
+    const d = ev.data;
+    if (d && d.__mgbleNav === 1 && d.action === 'back') closeGame(true);
+  });
+  // 直达兜底：?game=snake 或 /games/snake/ 路径都由根首页用 iframe 承载，
+  // 保证 BLE 连接始终留在顶层文档（游戏页自身若被顶层直接打开会自动 replace 到这里）。
+  const params = new URLSearchParams(location.search);
+  const m = location.pathname.match(/\/games\/([^/]+)\//);
+  const directGame = params.get('game') || (m ? m[1] : '');
+  if (directGame && /^[a-z0-9]+$/i.test(directGame)) {
+    const href = 'games/' + directGame + '/';
+    view.classList.add('on');
+    frame.src = href;
+    tellBleGame(href);
+    frame.addEventListener('load', focusFrame, { once: true });
+  }
+})();
+</script>
+<script src="assets/progress.js?v=2"></script>
+<script src="assets/skins.js"></script>
 <script src="assets/ble.js"></script>
 </body>
 </html>

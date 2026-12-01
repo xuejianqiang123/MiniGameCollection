@@ -1,6 +1,19 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
+<script data-mgble-top-redirect>
+// 顶层直接打开游戏页时归位到首页 iframe 承载，避免整页导航断开 BLE；iframe 内不触发
+(function(){try{
+  if (window.frameElement) return;
+  var path = location.pathname;
+  var m = path.match(/\/games\/([^/]+)\//);
+  var key = m ? m[1] : null;
+  if (!key) return;
+  var base = path.split('/games/')[0];
+  var home = location.origin + (base || '') + '/?game=' + encodeURIComponent(key);
+  if (location.href !== home) location.replace(home);
+}catch(e){}})();
+</script>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
 <title>打砖块</title>
@@ -18,6 +31,7 @@
   </div>
   <div class="hud">
     <div class="stat"><div class="label">得分</div><div class="value" id="score">0</div></div>
+    <div class="stat"><div class="label">最高</div><div class="value" id="best">0</div></div>
     <div class="stat"><div class="label">关卡</div><div class="value" id="stage">1</div></div>
     <div class="stat"><div class="label">生命</div><div class="value" id="lives">❤❤❤</div></div>
   </div>
@@ -32,6 +46,7 @@
   <p class="hint">电脑：移动鼠标或 ← → 键控制挡板，↑ 键发射 / 激光（点击 / 空格仍可用）<br>手机：在屏幕任意位置左右滑动控制挡板，点按发射<br>道具：每击碎 3 块砖掉落一个（黏球发射 / 分裂球 / 激光挡板），右侧面板查看说明<br><span id="pick-msg" style="color:#fbbf24;font-weight:700"></span></p>
 </div>
 <script src="../../assets/difficulty.js"></script>
+<script src="../../assets/rhythm.js"></script>
 <script src="../../assets/fx.js"></script>
 <script src="../../assets/items.js"></script>
 <script>
@@ -105,6 +120,7 @@
   function newGame() {
     const c = Diff.cfg();
     score = 0; lives = c.lives; stage = 1;
+    $('best').textContent = bestOf();
     brokenSinceDrop = 0;
     laserCharges = 0;
     clearTimeout(pickTimer);
@@ -260,9 +276,13 @@
     for (const b of bricks) if (b.flash > 0) b.flash--;
   }
 
+  const BEST_KEY = 'breakout_best';
+  function bestOf() { try { return parseInt(localStorage.getItem(BEST_KEY), 10) || 0; } catch (e) { return 0; } }
   function end(title, msg, cleared = false) {
     cancelAnimationFrame(raf);
     playing = false;
+    // 补齐此前唯一缺失的最高分持久化，与其它 11 款一致
+    try { if (score > bestOf()) localStorage.setItem(BEST_KEY, String(score)); } catch (e) {}
     $('ov-title').textContent = title;
     $('ov-msg').textContent = msg;
     $('ov-btn').textContent = cleared ? '下一关' : '再来一局';
@@ -345,6 +365,8 @@
   draw();
 })();
 </script>
+<script src="../../assets/progress.js?v=2"></script>
+<script src="../../assets/skins.js"></script>
 <script src="../../assets/ble.js"></script>
 </body>
 </html>

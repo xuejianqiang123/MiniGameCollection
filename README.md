@@ -38,6 +38,14 @@
 - **②b 按键映射**（可选）：把 `noti_*` 通知的**原始字节按条件映射为游戏键盘事件**（Arrow/WASD/空格等），规则存 localStorage 全页面通用。可配置通知类型（`noti_picks` / `noti_frets` / `noti_basic` / `noti_chord` / 任意）、字节下标（0 起）、条件（= / ≠ / > / < / 有数据）、比较值（0..255）、目标按键；支持启用/禁用/删除、120ms 节流防抖。
 - **③ 解析结果**：按类别固定槽位覆盖刷新（不滚动堆砌），通知附带注释的字节网格（`下标:值` + 中文含义），便于配映射规则。三类主要通知按固件结构体逐字节标注：`noti_picks`（9B：状态恒0 + 拨片A/B 角度 f32 小端）、`noti_frets`（44B：旋钮 + 指板 12行×3列按键 + BPM + 6 弦；按键为电平快照，释放基线由自动识别得出，并非固定 FF）、`noti_basic`（14B：调性/BPM/音量/电量/模式/端口位等）。**注意**：`noti_picks` 是角度采样而非拨弦事件（state 固件恒 0），拨弦事件见 `noti_chord`（含 pickid）/ `noti_event`（type=4 双拨）。
 
+### 为什么进出游戏不会断开 BLE
+
+大厅点击卡片时**不整页跳转**，而是在首页内嵌 `<iframe id="mgble-game-frame">` 打开游戏；BLE 连接始终由顶层大厅文档持有，返回大厅只是隐藏 iframe，**GATT 连接不随文档销毁而断开**。Web Bluetooth 的连接绑定在文档生命周期上——若用传统的 `<a href="games/.../">` 整页导航，浏览器必然断开连接；当前 Chrome/Edge 又不提供 `navigator.bluetooth.getDevices()` 免手势重连，断开后无法静默恢复，因此采用 iframe 方案。
+
+- 顶层把 `ble-notice / ble-pick / ble-fret / ble-strum / ble-music-info / ble-connection-state` 事件与合成按键（keydown/keyup）转发进 iframe；游戏页的 `window.MiniGameBLE` 从属实例只重放事件、不注入第二套侧栏、不自行连接。
+- **直达 / 刷新游戏页也会保住连接**：直接访问或在 `/games/xxx/` 刷新时，游戏页顶部的归位脚本检测到自己是顶层文档（`!window.frameElement`），立即 `location.replace` 到首页 `/?game=xxx`，由首页用 iframe 重新承载该游戏——BLE 连接始终留在根首页文档。这样无论「从首页点卡片」「直达游戏 URL」「在游戏页刷新」「返回大厅后再进」都不会因整页导航断开。归位脚本对 iframe 内文档自动失效，不会递归。
+- 游戏页「← 返回大厅」在 iframe 内被统一拦截并通知顶层关闭内嵌层，URL 同时清回首页路径（去掉 `?game=`）；浏览器后退键同样可返回大厅。
+
 桌面端 380px 展开 / 52px 导轨可切换，移动端为浮动按钮抽屉。需 Chrome/Edge 且 HTTPS/localhost。
 
 游戏可通过 `window.MiniGameBLE.connected / .deviceName / .musicInfo / .pickEnabled / .pickKeys / .pickState / .fretEnabled / .fretState / .fretPreset()` 与 `ble-notice`（`detail` 含 `tag/text/bytes/hits`）、`ble-pick`（拨片直连命中）、`ble-fret`（指板按下沿）、`ble-strum`（真拨弦）、`ble-music-info`（调性/BPM/音量/电量）、`ble-connection-state` 事件订阅通知；映射命中时自动向 `document` 派发 `keydown` + `keyup`，游戏原有的键盘监听无需改动即可响应。
@@ -146,14 +154,17 @@ Pages 已启用（Source 为 GitHub Actions），自动部署工作流为 `.gith
 ## 项目结构
 
 ```
-├── index.html              # 游戏大厅首页
+├── index.html              # 游戏大厅首页（iframe 内嵌游戏，BLE 连接常驻顶层）
 ├── assets/common.css       # 共享样式（主题色、HUD、弹窗等）
 ├── assets/ble.js           # BLE 共享模块（左侧常驻菜单栏，全页面自动注入）
 ├── assets/difficulty.js    # 三档难度共享模块（默认轻松，存档带版本号）
 ├── assets/fx.js            # 八项打击感共享引擎
 ├── assets/items.js         # 每游戏 3 专属道具引擎 + 右侧道具讲解面板（开关/埋点）
+├── assets/progress.js      # 跨局成长引擎（XP/等级/48 成就/结算反馈条/大厅进度条与图鉴）
+├── assets/skins.js         # 外观解锁（主题仅改 CSS 变量，Zen 音色/音阶按等级开放）
+├── assets/rhythm.js        # 3 易 1 难 + 缓冲的局内节奏相位计数器
 ├── assets/zen-audio.js     # 放松音乐共享 Web Audio 底座（音色/五声吸附/复音）
-├── assets/zen-ui.js        # 放松音乐共享状态栏与发声统计
+├── assets/zen-ui.js        # 放松音乐共享状态栏、发声统计、陪伴天数与旋律回听
 ├── games/                  # 每个游戏均为独立的单文件页面
 │   ├── 经典 12 款：snake/ tetris/ breakout/ mole/ plane/
 │   │              flappy/ dino/ pianotiles/ jumpjump/ down100/
@@ -174,3 +185,8 @@ Pages 已启用（Source 为 GitHub Actions），自动部署工作流为 `.gith
 - 🎬 12 款经典游戏统一接入八项打击感效果，每款 3 个专属道具（共 36 个）
 - 🎵 4 款放松音乐玩法：指弹板 / 拨片直接发声，五声音阶锁保证怎么弹都好听，零判定零失败；BLE 真拨弦与音乐信息已事件化
 - 🎚️ 经典游戏全部默认「轻松」；难度存档带版本号，旧格式残留的「标准」自动作废，只有主动选择才记住
+- 🏅 跨局成长：`assets/progress.js` 自动结算 XP / 等级（10 级），**48 个成就**（16 游戏×3，探索型复用道具统计），大厅有等级进度条与成就图鉴；16 款全覆盖，打砖块补齐最高分。成就按游戏归属判定（玩 A 游戏不会点亮 B 游戏的技巧成就），存档带版本号 v2，旧版误点亮的成就自动迁移清除。脚本引用带 `?v=2` 破浏览器缓存，确保修复立即生效
+- 🎨 外观解锁：`assets/skins.js` 3 套主题只覆盖 CSS 变量、不影响任何难度或判定；Zen 音色/音阶按等级开放， relax 玩法新增陪伴天数与「回听最近旋律」（最多 200 音，不打断演奏）
+- 🔁 节奏曲线：`assets/rhythm.js` 实现「3 易 1 难 + 缓冲」相位；难度三档新增声明性 `features` 提示开关（数值完全不变，默认仍轻松）
+- 📖 完整玩法与按键方案见 `docs/玩法内容改进方案.md`、`docs/按键响应问题排查与修复说明.md`
+- ⌨️ 输入优化：iframe 自动聚焦与顶层键盘兜底、切游戏自动刷新 BLE 预设、`fireKey` 按游戏选按压时长、跳一跳过滤系统重复键、贪吃蛇方向队列；详见 `docs/按键响应问题排查与修复说明.md`

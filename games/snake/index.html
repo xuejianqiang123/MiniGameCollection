@@ -1,6 +1,19 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
+<script data-mgble-top-redirect>
+// 顶层直接打开游戏页时归位到首页 iframe 承载，避免整页导航断开 BLE；iframe 内不触发
+(function(){try{
+  if (window.frameElement) return;
+  var path = location.pathname;
+  var m = path.match(/\/games\/([^/]+)\//);
+  var key = m ? m[1] : null;
+  if (!key) return;
+  var base = path.split('/games/')[0];
+  var home = location.origin + (base || '') + '/?game=' + encodeURIComponent(key);
+  if (location.href !== home) location.replace(home);
+}catch(e){}})();
+</script>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
 <title>贪吃蛇</title>
@@ -32,6 +45,7 @@
   <p class="hint">电脑：方向键或 WASD 控制，空格暂停<br>手机：在棋盘上滑动改变方向<br>道具：每吃 3 个食物掉落一个（蜕皮冲刺 / 诱饵果 / 夜视鳞片），走到光圈上拾取；右侧面板查看说明<br><span id="pick-msg" style="color:#fbbf24;font-weight:700"></span></p>
 </div>
 <script src="../../assets/difficulty.js"></script>
+<script src="../../assets/rhythm.js"></script>
 <script src="../../assets/fx.js"></script>
 <script src="../../assets/items.js"></script>
 <script>
@@ -47,19 +61,34 @@
     hard:   {name: '极限', start: 140, step: 3, min: 60},
   });
 
-  let snake, dir, nextDir, food, score, timer, speed, baseSpeed, eaten, pickTimer, speedBoostUntil, playing = false, paused = false;
+  let snake, dir, nextDir, dirQueue, food, score, timer, speed, baseSpeed, eaten, pickTimer, speedBoostUntil, playing = false, paused = false;
   // 共享打击感 + 道具引擎；网格游戏中道具静止（fall:0），由蛇头经过拾取
   const FX = MiniGameFX.create(cv, {W: 480, H: 480, trailColor: '52,211,153'});
   // 专属道具：蜕皮冲刺 / 诱饵果 / 夜视鳞片
   const Items = MiniGameItems.create(cv, {W: 480, H: 480, game: 'snake'});
   // 贪吃蛇是网格游戏：关掉随机掉落，改由里程碑定点投放，道具存活 16 秒
   Items.configure({dropRate: 0, dropLife: 16000});
+  // 3 易 1 难节奏：仅决定提示/掉落表现，不改变速度与判定
+  let phaseMsg = '';
+  let phaseTimer = null;
+  const Rhythm = MiniGameRhythm.create({onPhase: p => {
+    if (p === 'buffer') {
+      phaseMsg = '🎁 缓冲段：道具必现';
+      clearTimeout(phaseTimer);
+      phaseTimer = setTimeout(() => { phaseMsg = ''; const m = $('pick-msg'); if (m) m.textContent = ''; }, 1800);
+    } else if (p === 'hard') {
+      phaseMsg = '⚡ 高强度段';
+      clearTimeout(phaseTimer);
+      phaseTimer = setTimeout(() => { phaseMsg = ''; }, 1200);
+    }
+  }});
   $('best').textContent = localStorage.getItem(BEST_KEY) || 0;
 
   function reset() {
     snake = [{x: 11, y: 12}, {x: 10, y: 12}, {x: 9, y: 12}];
     dir = {x: 1, y: 0};
     nextDir = dir;
+    dirQueue = [];
     score = 0;
     eaten = 0;
     speedBoostUntil = 0;
@@ -110,7 +139,7 @@
       clearTimeout(pickTimer);
       pickTimer = setTimeout(() => { $('pick-msg').textContent = ''; }, 1800);
     }
-    dir = nextDir;
+    if (dirQueue.length) { nextDir = dirQueue.shift(); dir = nextDir; } // 每 tick 消费一个排队方向
     const head = {x: snake[0].x + dir.x, y: snake[0].y + dir.y};
     const hitWall = head.x < 0 || head.y < 0 || head.x >= N || head.y >= N;
     const hitSelf = snake.some(s => s.x === head.x && s.y === head.y);
@@ -129,7 +158,12 @@
       score += Items.onScore(baitOn ? 30 : 10, head.x * CELL, head.y * CELL);
       if (baitOn) speedBoostUntil = Date.now() + 1000;
       placeFood();
-      if (++eaten % 3 === 0) dropItemAhead(head);
+      if (++eaten % 3 === 0) {
+        const ph = Rhythm.mark(); // 3易1难：buffer 相位再补一个提示道具，不影响速度/判定
+        dropItemAhead(head);
+        if (ph === 'buffer') Items.grant('night');
+        const pm = $('pick-msg'); if (pm && phaseMsg) pm.textContent = phaseMsg;
+      }
       baseSpeed = Math.max(Diff.cfg().min, baseSpeed - Diff.cfg().step);
     } else {
       snake.pop();
@@ -166,7 +200,23 @@
     ctx.arc(ex - dir.y * 4, ey - dir.x * 4, 2.2, 0, Math.PI * 2);
     ctx.arc(ex + dir.y * 4, ey + dir.x * 4, 2.2, 0, Math.PI * 2);
     ctx.fill();
-    if (Items.effect('night') > 0) {
+    // 机制档位：轻松档常驻弱化危险提示（仅高亮下一格，纯视觉不改判定）；
+    // 标准/极限档沿用道具夜视，极限档连道具提示也关闭。
+    const feat = Diff.cfg().features || {};
+    const diffKey = (Diff.current && Diff.current()) || 'normal';
+    const alwaysHint = feat.hint === 'full' && diffKey === 'easy';
+    const noHint = feat.hint === 'off' && diffKey === 'hard';
+    if (alwaysHint && !(Items.effect('night') > 0)) {
+      const nx = h.x + dir.x, ny = h.y + dir.y;
+      const danger = nx < 0 || nx >= N || ny < 0 || ny >= N || snake.some(s => s.x === nx && s.y === ny);
+      if (danger) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(248,113,113,0.7)'; ctx.lineWidth = 2;
+        ctx.strokeRect(nx * CELL + 2, ny * CELL + 2, CELL - 4, CELL - 4);
+        ctx.restore();
+      }
+    }
+    if (Items.effect('night') > 0 && !noHint) {
       // 夜视鳞片：未来两步虚线 + 危险格高亮（纯信息，不改判定）
       ctx.save();
       ctx.strokeStyle = 'rgba(56,189,248,0.9)';
@@ -221,8 +271,12 @@
 
   function setDir(x, y) {
     if (!playing || paused) return;
-    if (x === -dir.x && y === -dir.y) return; // 不能掉头
-    nextDir = {x, y};
+    // 用队列末尾（最新待执行方向）做掉头判定，避免同一 tick 连按两次绕过保护
+    const tail = dirQueue.length ? dirQueue[dirQueue.length - 1] : nextDir;
+    if (x === -tail.x && y === -tail.y) return;
+    if (tail.x === x && tail.y === y) return; // 重复同向不排队
+    if (dirQueue.length >= 2) dirQueue.shift(); // 最多缓存 2 步，防止长按堆积
+    dirQueue.push({x, y});
   }
 
   function togglePause() {
@@ -267,6 +321,8 @@
   draw();
 })();
 </script>
+<script src="../../assets/progress.js?v=2"></script>
+<script src="../../assets/skins.js"></script>
 <script src="../../assets/ble.js"></script>
 </body>
 </html>
