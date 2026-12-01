@@ -56,10 +56,12 @@
   const cv = $('board'), ctx = cv.getContext('2d');
   const BEST_KEY = 'racing_best';
   // 难度=初速/加速度/速度上限/每波占道上限/变道反应窗口(帧)
+  // 死局修复：每波最多占 1 道（至少留 2 道可走）+ 加大波次间隔，杜绝两波纵向汇聚把 3 道封死。
+  // 极限难度保留更高速度/加速度作为难度来源，不再靠"一波占 2 道"（那是死局根因）。
   const Diff = MiniGameDiff.create('racing', {
-    easy:   {name: '轻松', start: 3.2, accel: 0.0008, max: 6,  maxCars: 1, window: 30},
-    normal: {name: '标准', start: 4.5, accel: 0.0015, max: 9,  maxCars: 1, window: 20},
-    hard:   {name: '极限', start: 6,   accel: 0.0035, max: 14, maxCars: 2, window: 12},
+    easy:   {name: '轻松', start: 3.2, accel: 0.0008, max: 6,  maxCars: 1, window: 44},
+    normal: {name: '标准', start: 4.5, accel: 0.0015, max: 9,  maxCars: 1, window: 34},
+    hard:   {name: '极限', start: 6,   accel: 0.0035, max: 14, maxCars: 1, window: 20},
   });
   const laneX = i => ROAD_X + i * LANE_W + LANE_W / 2;
   let lane, carX, cars, dashes, speed, dist, carSlowUntil, playing = false, raf, spawnGap, lastOpen;
@@ -286,6 +288,6 @@
 </script>
 <script src="../../assets/progress.js?v=2"></script>
 <script src="../../assets/skins.js"></script>
-<script src="../../assets/ble.js"></script>
+<script src="../../assets/ble.js?v=7"></script>
 </body>
 </html>

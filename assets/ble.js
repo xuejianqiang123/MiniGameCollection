@@ -796,7 +796,7 @@ const MGBLE_HTML = `
         <div class="fret-add"><select id="fretAddRow" class="mgselect"></select><select id="fretAddCol" class="mgselect"></select><select id="fretAddKey" class="mgselect"></select><button id="fretAdd" class="mgbtn tiny">添加</button></div>
         <div id="fretStatus" class="pick-status">等待 noti_frets…</div>
       </div>
-      <p class="ble-hint">A/B 拨片的上下拨动 → 游戏按键，从角度变化自动判向（固件同款判据）。<b>进入游戏自动套用本游戏预设</b>（打砖块：A↑/A↓ 移动挡板，B↑/B↓ 按 ↑ 发射），下拉框可随时改；阈值调小=更灵敏，调大=更抗抖；哪个拨片上下识别反了，就单独勾选它的「A 反向 / B 反向」。</p>
+      <p class="ble-hint">A/B 拨片的上下拨动 → 游戏按键，从角度变化自动判向（固件同款判据）。<b>进入游戏自动套用本游戏预设</b>（打砖块：A↑/A↓ 移动挡板，B↑/B↓ 按 ↑ 发射），下拉框可随时改；阈值调小=更灵敏，调大=更抗抖；哪个拨片上下识别反了，就单独勾选它的「A 反向 / B 反向」。<b>按住蓄力类（跳一跳）：拨片下压开始蓄力，保持按住不松，角度回零（拨片松开）才起跳</b>。</p>
       <p class="ble-hint">指板 12×3 按键上报的是<b>电平快照</b>而非按下事件，此处自动学习释放基线（C2 释放 255 / Neo 释放 0）并检测按下沿。<b>进入游戏自动套用本游戏指板预设</b>，拨片负责方向，指板负责动作键（空格 / DFJK / 数字）。</p>
       <div id="mgble-maplist" class="map-list"></div>
       <div class="map-add">
@@ -1034,10 +1034,29 @@ function ruleTagMatches(ruleTag, tag) {
   return ruleTag === '*' ? String(tag).indexOf('noti_') === 0 : ruleTag === tag;
 }
 
-// 派发一次按键（keydown + 延迟 keyup），按压时长按游戏机制选择：
+// 按键派发：默认 keydown + 延迟 keyup（按游戏机制选时长）；
+// HOLD = 按住不放，等外部（拨片角度回零＝物理松开）显式 releaseHeldKey 才发 keyup。
+// 蓄力类玩法（跳一跳）必须用 HOLD：固定时长 keyup 会在玩家仍下压时提前起跳。
+const HOLD = -1;
+const heldCount = Object.create(null); // key -> 按住次数，避免多拨片方向互相误放
+
+function emitKey(key, type) {
+  try {
+    const e = new KeyboardEvent(type, { key, bubbles: true, cancelable: true });
+    document.dispatchEvent(e);
+  } catch (err) {
+    const e = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(e, 'key', { value: key });
+    document.dispatchEvent(e);
+  }
+  relayToFrame('key', { type, key }); // 游戏在 iframe 内监听自己的 document
+}
+
+// 按压时长按游戏机制选择：
 //   持续状态机（下100层 keys[]）需 220ms 才能跨过采样帧；
-//   蓄力类（跳一跳 TAP_MS=150）需 ≥160ms 才被判为长按、松开即起跳；
-//   其余短按触发类保持 60ms。iframe 从属层只透传 type，不再二次补 keyup。
+//   字节映射规则命中跳一跳空格仍走 170ms（点按两次起跳的老语义，保留兼容）；
+//   拨片直连的跳一跳空格改走 HOLD，由拨片松开驱动 keyup；
+//   其余短按触发类保持 60ms。
 function keyHoldMs(key) {
   const g = fretGameKey();
   if (g === 'down100') return 220;
@@ -1047,19 +1066,24 @@ function keyHoldMs(key) {
 }
 function fireKey(key, holdMs) {
   const ms = holdMs == null ? keyHoldMs(key) : holdMs;
-  const fire = (type) => {
-    try {
-      const e = new KeyboardEvent(type, { key, bubbles: true, cancelable: true });
-      document.dispatchEvent(e);
-    } catch (err) {
-      const e = new Event(type, { bubbles: true, cancelable: true });
-      Object.defineProperty(e, 'key', { value: key });
-      document.dispatchEvent(e);
-    }
-    relayToFrame('key', { type, key }); // 游戏在 iframe 内监听自己的 document
-  };
-  fire('keydown');
-  setTimeout(() => fire('keyup'), ms);
+  emitKey(key, 'keydown');
+  if (ms === HOLD) {
+    heldCount[key] = (heldCount[key] || 0) + 1;
+    return; // 不排定 keyup，等拨片松开
+  }
+  setTimeout(() => emitKey(key, 'keyup'), ms);
+}
+function releaseHeldKey(key) {
+  if (!heldCount[key]) return;
+  if (--heldCount[key] > 0) return;
+  delete heldCount[key];
+  emitKey(key, 'keyup');
+}
+function releaseAllHeldKeys() {
+  Object.keys(heldCount).forEach((key) => {
+    delete heldCount[key];
+    emitKey(key, 'keyup');
+  });
 }
 
 // 通知到达时匹配所有规则；同一规则 120ms 内不重复触发，避免高频通知刷屏
@@ -1150,6 +1174,7 @@ let pickCfg = {
   keys: Object.assign({}, PICK_DEFAULT), gameKeys: {}, gamesDone: {}
 };
 const pickCh = [null, null];
+const pickHeldKey = [null, null]; // 每个拨片通道当前按住的蓄力键（角度回零才释放）
 
 function pickNum(v, lo, hi, def) {
   const n = Number(v);
@@ -1224,15 +1249,27 @@ function savePickCfg() {
   try { localStorage.setItem(PICK_STORE, JSON.stringify(pickCfg)); } catch (e) {}
 }
 function resetPickState() {
+  // 断开/切游戏时把仍按住的蓄力键释放掉，避免跳一跳卡在蓄力态
+  for (let ch = 0; ch < 2; ch++) {
+    if (pickHeldKey[ch]) { releaseHeldKey(pickHeldKey[ch]); pickHeldKey[ch] = null; }
+  }
   pickCh[0] = pickCh[1] = null;
   const el = document.getElementById('pickStatus');
   if (el) el.textContent = '等待 noti_picks…';
 }
+// 是否是「按住蓄力、松开才动作」的键：目前仅跳一跳的空格。
+// 下压时发 keydown 并保持；同一拨片再次下压（未回零）不应重复 keydown。
+function isHoldKey(key) { return fretGameKey() === 'jumpjump' && key === ' '; }
 function firePick(ch, dir) {
   const id = ch === 0 ? (dir > 0 ? 'Ad' : 'Au') : (dir > 0 ? 'Bd' : 'Bu');
   const key = activePickKeys()[id];
   if (!key) return;
-  fireKey(key);
+  if (isHoldKey(key)) {
+    // 该拨片通道尚未按住 → 发 keydown 进入蓄力；已按住则忽略，等松开再释放
+    if (!pickHeldKey[ch]) { pickHeldKey[ch] = key; fireKey(key, HOLD); }
+  } else {
+    fireKey(key);
+  }
   const label = KEY_LABEL[key] || key;
   const lastEl = document.getElementById('mapLast');
   if (lastEl) lastEl.textContent = `拨片 ${ch ? 'B' : 'A'} ${dir > 0 ? '下拨' : '上拨'} → ${label}`;
@@ -1270,7 +1307,12 @@ function feedPickDriver(tag, bytes) {
     st.vel = span > 0 ? (pos - st.hist[0].p) * 1000 / span : 0;
 
     const A = pickCfg.ang, V = pickCfg.vel;
-    if (Math.abs(pos) < A * 0.75) st.trig = 0;       // 回零才允许再次触发（固件同款）
+    // 回零判定：角度必须真正往回走到接近基线（|pos| < 阈值），才视为拨片松开。
+    // 松开的那一刻释放该通道按住的蓄力键（如跳一跳空格），让游戏收到 keyup 起跳。
+    if (Math.abs(pos) < A * 0.75) {
+      st.trig = 0;                                    // 回零才允许再次触发（固件同款）
+      if (pickHeldKey[ch]) { releaseHeldKey(pickHeldKey[ch]); pickHeldKey[ch] = null; }
+    }
     let dir = 0;
     if (st.trig === 0) {
       if (pos > A && st.vel > V) dir = 1;             // 下拨：pos>+8° 且 vel>+50°/s
@@ -1888,7 +1930,7 @@ function installSlave() {
           document.dispatchEvent(ev);
         }
       };
-      // 顶层 fireKey 已是按压时长的唯一权威（keydown + 定时 keyup），
+      // 顶层 fireKey 是按压时长的唯一权威：短按＝定时 keyup，蓄力类＝拨片松开才 keyup。
       // 这里只按 payload 的 type 原样派发，绝不再二次补发 keyup，否则按压时长翻倍。
       fire(p.type === 'keyup' ? 'keyup' : 'keydown');
     }
